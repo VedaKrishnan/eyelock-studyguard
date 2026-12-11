@@ -1,0 +1,8 @@
+{
+  "generated_at_utc": "2026-12-11T08:08:54.778069+00:00",
+  "status": "passed",
+  "exit_code": 0,
+  "html_report": "reports\\selenium\\selenium_report.html",
+  "junit_xml": "reports\\selenium\\selenium_junit.xml",
+  "browser": "Google Chrome (Headless)"
+}

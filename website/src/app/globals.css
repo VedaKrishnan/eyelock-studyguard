@@ -1,0 +1,173 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root,
+html.light {
+  color-scheme: light;
+  --sg-navy-950: 248 250 252;
+  --sg-navy-900: 255 255 255;
+  --sg-navy-850: 241 245 249;
+  --sg-navy-800: 226 232 240;
+  --sg-navy-700: 203 213 225;
+  --sg-bg: #f8fafc;
+  --sg-surface: #ffffff;
+  --sg-text: #0f172a;
+  --sg-muted: #475569;
+  --sg-border: #e2e8f0;
+  --sg-chart-grid: #e2e8f0;
+  --sg-chart-tick: #475569;
+  --sg-tooltip-bg: #ffffff;
+  --sg-tooltip-border: #cbd5e1;
+  --sg-tooltip-text: #0f172a;
+}
+
+html.dark {
+  color-scheme: dark;
+  --sg-navy-950: 5 9 20;
+  --sg-navy-900: 10 16 34;
+  --sg-navy-850: 14 22 46;
+  --sg-navy-800: 19 30 59;
+  --sg-navy-700: 28 43 82;
+  --sg-bg: #050914;
+  --sg-surface: #0a1022;
+  --sg-text: #f8fafc;
+  --sg-muted: #94a3b8;
+  --sg-border: #1e293b;
+  --sg-chart-grid: #1e293b;
+  --sg-chart-tick: #94a3b8;
+  --sg-tooltip-bg: #0a1022;
+  --sg-tooltip-border: #1e293b;
+  --sg-tooltip-text: #f8fafc;
+}
+
+body {
+  background-color: var(--sg-bg);
+  color: var(--sg-text);
+  font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+/* Light-mode surface & text contrast harmony across shared slate utility classes */
+html.light .sg-card {
+  border-color: #cbd5e1;
+  background-color: #ffffff;
+  box-shadow: 0 4px 20px rgba(15, 23, 42, 0.05);
+}
+
+html.light .sg-input {
+  border-color: #cbd5e1;
+  background-color: #ffffff;
+  color: #0f172a;
+}
+
+html.light .sg-input::placeholder {
+  color: #94a3b8;
+}
+
+html.light .sg-btn-secondary {
+  border-color: rgba(8, 145, 178, 0.35);
+  background-color: rgba(6, 182, 212, 0.1);
+  color: #0e7490;
+}
+
+html.light .sg-btn-ghost {
+  border-color: #cbd5e1;
+  background-color: #f1f5f9;
+  color: #1e293b;
+}
+
+html.light .sg-btn-ghost:hover {
+  background-color: #e2e8f0;
+}
+
+html.light .border-slate-800,
+html.light .border-slate-800\/80,
+html.light .border-slate-700,
+html.light .border-slate-700\/80 {
+  border-color: #cbd5e1;
+}
+
+html.light .text-slate-100,
+html.light .text-slate-200 {
+  color: #1e293b;
+}
+
+html.light .text-slate-300 {
+  color: #334155;
+}
+
+html.light .text-slate-400 {
+  color: #64748b;
+}
+
+html.light .text-cyanbrand-400 {
+  color: #0891b2;
+}
+
+html.light .text-emerald-200,
+html.light .text-emerald-300,
+html.light .text-emerald-400 {
+  color: #047857;
+}
+
+html.light .text-rose-200,
+html.light .text-rose-300,
+html.light .text-rose-400 {
+  color: #be123c;
+}
+
+html.light .text-amber-200,
+html.light .text-amber-300,
+html.light .text-amber-400 {
+  color: #b45309;
+}
+
+/* Keep explicit dark video viewport / colored gradient badges readable in light mode */
+html.light h1.text-white,
+html.light h2.text-white,
+html.light h3.text-white,
+html.light .sg-card p.text-white,
+html.light .sg-card span.text-white,
+html.light .sg-card strong.text-white,
+html.light .sg-card div.text-white {
+  color: #0f172a;
+}
+
+html.light .sg-preserve-white,
+html.light .sg-preserve-white .text-white,
+html.light .sg-btn-primary,
+html.light .sg-btn-danger,
+html.light [class*="from-electric-600"] .text-white,
+html.light .bg-electric-600.text-white,
+html.light .bg-cyanbrand-500.text-white,
+html.light .bg-emerald-600.text-white,
+html.light .bg-rose-600.text-white {
+  color: #ffffff;
+}
+
+@layer components {
+  .sg-card {
+    @apply rounded-2xl border border-slate-800/80 bg-navy-900/90 p-5 shadow-lg shadow-black/25 backdrop-blur-sm;
+  }
+
+  .sg-input {
+    @apply w-full rounded-xl border border-slate-700/80 bg-navy-950/90 px-3.5 py-2.5 text-sm text-slate-100 placeholder-slate-500 transition focus:border-cyanbrand-400 focus:outline-none focus:ring-2 focus:ring-cyanbrand-400/25;
+  }
+
+  .sg-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-electric-600 to-cyanbrand-500 px-4 py-2.5 text-sm font-semibold text-white shadow-md shadow-electric-600/25 transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .sg-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-cyanbrand-500/40 bg-cyanbrand-500/10 px-4 py-2.5 text-sm font-semibold text-cyanbrand-400 transition hover:bg-cyanbrand-500/20 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .sg-btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-navy-800/70 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-slate-600 hover:bg-navy-800 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .sg-btn-danger {
+    @apply inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/40 bg-rose-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition hover:bg-rose-500 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+}

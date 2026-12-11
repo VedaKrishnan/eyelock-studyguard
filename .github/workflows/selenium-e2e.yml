@@ -1,0 +1,51 @@
+name: Selenium E2E — Website & FastAPI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  selenium-e2e:
+    name: Headless Chrome Selenium E2E
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            backend/requirements.txt
+            tests/e2e/requirements-e2e.txt
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: website/package-lock.json
+
+      - name: Setup Google Chrome
+        uses: browser-actions/setup-chrome@v1
+
+      - name: Install backend & Selenium dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt -r tests/e2e/requirements-e2e.txt
+
+      - name: Install Next.js website dependencies
+        working-directory: website
+        run: npm ci
+
+      - name: Run Selenium E2E test suite & generate reports
+        run: python tests/e2e/run_selenium_e2e.py
+
+      - name: Upload Selenium HTML, XML & JSON reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: selenium-e2e-reports
+          path: reports/selenium/

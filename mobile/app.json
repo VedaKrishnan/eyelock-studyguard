@@ -1,0 +1,33 @@
+{
+  "expo": {
+    "name": "EyeLock StudyGuard",
+    "slug": "eyelock-studyguard",
+    "scheme": "eyelock-studyguard",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "android": {
+      "package": "com.eyelock.studyguard",
+      "adaptiveIcon": {
+        "foregroundImage": "./assets/adaptive-icon.png",
+        "backgroundColor": "#0A1632"
+      },
+      "googleServicesFile": "./google-services.json",
+      "permissions": [
+        "android.permission.CAMERA",
+        "android.permission.RECORD_AUDIO",
+        "android.permission.POST_NOTIFICATIONS",
+        "android.permission.USE_BIOMETRIC",
+        "android.permission.USE_FINGERPRINT"
+      ]
+    },
+    "plugins": [
+      "./plugins/withEyeLockKiosk",
+      "expo-asset",
+      "expo-notifications",
+      "expo-font"
+    ]
+  }
+}
