@@ -78,13 +78,7 @@ jobs:
           disable-animations: true
           emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim
           script: |
-            mkdir -p reports/appium
-            nohup appium --port 4723 > reports/appium/appium_server.log 2>&1 &
-            for i in $(seq 1 30); do
-              if curl -fsS http://127.0.0.1:4723/status > /dev/null 2>&1; then break; fi
-              sleep 2
-            done
-            RUN_APPIUM_LIVE=1 EYELOCK_APK_PATH="$(pwd)/mobile/android/app/build/outputs/apk/debug/app-debug.apk" pytest tests/e2e/appium/test_mobile_app.py -v --html=reports/appium/appium_report.html --self-contained-html --junitxml=reports/appium/appium_junit.xml
+            bash tests/e2e/run_appium_ci.sh
 
       - name: Upload Appium Reports & Debug APK
         if: always()
