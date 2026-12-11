@@ -51,9 +51,10 @@ jobs:
         working-directory: mobile/android
         env:
           NODE_ENV: production
+          EYELOCK_BUNDLE_JS_IN_DEBUG: "true"
         run: |
           chmod +x gradlew
-          ./gradlew assembleDebug --no-daemon --max-workers=2 --stacktrace
+          ./gradlew assembleDebug --no-daemon --max-workers=2 -PreactNativeArchitectures=x86_64 --stacktrace
 
       - name: Install Python E2E & Appium Server
         run: |
