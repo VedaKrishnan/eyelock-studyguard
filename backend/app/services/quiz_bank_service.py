@@ -269,6 +269,99 @@ def generate_fallback_topic_quiz(
         },
     ]
 
+    additional_prompts = [
+        (
+            f"When first approaching an unfamiliar problem in {topic}, what should you identify?",
+            f"{topic} — Problem Setup",
+            "Identifying the goal, known information, and relevant principle makes the solution path clearer.",
+        ),
+        (
+            f"When a formula for {chapter} is uncertain, what is the best next step?",
+            f"{chapter} — Formula Recall",
+            "Re-deriving a relationship from its definitions is more reliable than guessing or memorizing an unsupported result.",
+        ),
+        (
+            f"How can you check whether a numerical answer in {topic} is plausible?",
+            f"{topic} — Answer Checking",
+            "Checking units and approximate magnitude can reveal calculation or setup errors.",
+        ),
+        (
+            f"After getting a practice question on {chapter} wrong, what review is most useful?",
+            f"{chapter} — Error Analysis",
+            "Finding the first mistaken step addresses the underlying misconception rather than just the final answer.",
+        ),
+        (
+            f"How should you review a concept from {topic} that you learned several days ago?",
+            f"{topic} — Spaced Practice",
+            "Attempting recall after a gap strengthens retention better than repeatedly rereading immediately.",
+        ),
+        (
+            f"What is a useful way to test whether you understand a concept in {chapter}?",
+            f"{chapter} — Explain and Apply",
+            "Explaining an idea in your own words and applying it to a new example checks understanding and transfer.",
+        ),
+        (
+            f"When two ideas in {topic} seem similar, how can you tell them apart?",
+            f"{topic} — Compare Concepts",
+            "Comparing their definitions, assumptions, and examples makes important distinctions explicit.",
+        ),
+        (
+            f"If you are stuck on a difficult {chapter} problem, what is a productive next step?",
+            f"{chapter} — Simplify a Problem",
+            "Trying a simpler case can expose the relevant pattern without abandoning the underlying problem.",
+        ),
+        (
+            f"What should a useful error log for {topic} record?",
+            f"{topic} — Learning from Errors",
+            "Recording the mistake, its cause, and a correction helps prevent the same error on later problems.",
+        ),
+        (
+            f"If you guessed correctly on a question about {chapter}, what should you do?",
+            f"{chapter} — Verify Understanding",
+            "Re-solving and explaining the answer confirms understanding rather than relying on a lucky guess.",
+        ),
+        (
+            f"How can you turn a section heading about {topic} into an effective self-test?",
+            f"{topic} — Retrieval Practice",
+            "Turning the heading into a question and answering it without notes practices active retrieval.",
+        ),
+        (
+            f"When preparing for an assessment on {chapter}, how should you prioritize topics?",
+            f"{chapter} — Study Priorities",
+            "Prioritizing topics you find difficult while revisiting mastered material periodically balances learning and retention.",
+        ),
+        (
+            f"What is the benefit of solving a new example after reviewing {topic}?",
+            f"{topic} — Transfer Practice",
+            "A new example checks whether you can apply the concept beyond a memorized solution.",
+        ),
+        (
+            f"How should you respond when your first approach to a {chapter} problem does not work?",
+            f"{chapter} — Strategy Adjustment",
+            "Rechecking assumptions and trying another relevant principle is more effective than repeating the same failed steps.",
+        ),
+        (
+            f"How can you make a short revision session on {topic} effective?",
+            f"{topic} — Focused Revision",
+            "Setting a specific recall or practice goal keeps a short session focused and measurable.",
+        ),
+    ]
+    generic_tail.extend(
+        {
+            "question_text": question_text,
+            "topic_label": topic_label,
+            "options": [
+                "Use the deliberate strategy described in the question",
+                "Guess without checking the problem or the underlying concept",
+                "Skip practice and rely only on rereading familiar material",
+                "Ignore feedback and repeat the same approach each time",
+            ],
+            "correct_index": 0,
+            "explanation": explanation,
+        }
+        for question_text, topic_label, explanation in additional_prompts
+    )
+
     pool = domain_bank + generic_tail
     selected = pool[: max(1, min(num_questions, len(pool)))]
     return selected, "fallback_question_bank"

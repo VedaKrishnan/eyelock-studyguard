@@ -43,6 +43,8 @@ class Settings(BaseSettings):
     SMTP_USE_TLS: bool = True
     EMAIL_MAX_RETRIES: int = 3
     EMAIL_RETRY_BASE_SECONDS: int = 60
+    RESEND_API_KEY: str = ""
+    RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
 
     FIREBASE_CREDENTIALS_PATH: str = ""
     ENABLE_BACKGROUND_SCHEDULER: bool = True
@@ -80,6 +82,9 @@ class Settings(BaseSettings):
 
     @property
     def smtp_missing_fields(self) -> List[str]:
+        if self.RESEND_API_KEY.strip() and self.RESEND_FROM_EMAIL.strip():
+            return []
+
         missing: List[str] = []
         host = self.SMTP_HOST.strip().lower()
         if not host:

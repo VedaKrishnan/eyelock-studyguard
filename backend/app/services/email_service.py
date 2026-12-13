@@ -13,6 +13,7 @@ import smtplib
 from typing import Any
 from uuid import UUID
 
+import httpx
 from email_validator import EmailNotValidError, validate_email
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -73,10 +74,10 @@ def validate_recipient_email(email: str | None) -> str:
 
 
 def _validate_sender_email(email: str | None) -> str:
-    """Validate SMTP_FROM_EMAIL while permitting internal .local/.test development defaults."""
+    """Validate an email sender while permitting internal .local/.test development defaults."""
     cleaned = (email or "").strip().lower()
     if not cleaned or not _EMAIL_FORMAT_RE.match(cleaned):
-        raise ValueError("Invalid SMTP_FROM_EMAIL format.")
+        raise ValueError("Invalid sender email format.")
     if cleaned.endswith(".local"):
         return cleaned
     try:
@@ -87,7 +88,7 @@ def _validate_sender_email(email: str | None) -> str:
         )
         return info.normalized.lower()
     except EmailNotValidError as exc:
-        raise ValueError(f"Invalid SMTP_FROM_EMAIL format: {exc}") from exc
+        raise ValueError(f"Invalid sender email format: {exc}") from exc
 
 
 def _effective_smtp_password(settings: Settings) -> str:
@@ -107,6 +108,7 @@ def _scrub_secrets(message: str | None, settings: Settings) -> str:
         settings.SMTP_PASSWORD,
         _effective_smtp_password(settings),
         settings.SMTP_USERNAME,
+        settings.RESEND_API_KEY,
     ):
         if secret and len(secret) >= 3 and secret in text:
             text = text.replace(secret, "[REDACTED]")
@@ -114,20 +116,23 @@ def _scrub_secrets(message: str | None, settings: Settings) -> str:
 
 
 def get_smtp_configuration_status() -> dict[str, Any]:
-    """Return non-sensitive SMTP readiness status without exposing secrets or passwords."""
+    """Return non-sensitive email readiness status without exposing credentials."""
     settings = get_settings()
     missing = list(settings.smtp_missing_fields)
+    using_resend = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
+    sender_email = settings.RESEND_FROM_EMAIL if using_resend else settings.SMTP_FROM_EMAIL
+    sender_field = "RESEND_FROM_EMAIL" if using_resend else "SMTP_FROM_EMAIL"
     from_valid = True
     try:
-        normalized_from = _validate_sender_email(settings.SMTP_FROM_EMAIL)
+        normalized_from = _validate_sender_email(sender_email)
     except ValueError:
         normalized_from = ""
         from_valid = False
-        if "SMTP_FROM_EMAIL" not in missing:
-            missing.append("SMTP_FROM_EMAIL")
+        if sender_field not in missing:
+            missing.append(sender_field)
 
     username_clean = settings.SMTP_USERNAME.strip().lower()
-    sender_matches = bool(username_clean) and (normalized_from == username_clean)
+    sender_matches = not using_resend and bool(username_clean) and (normalized_from == username_clean)
     configured = len(missing) == 0 and from_valid
     return {
         "configured": configured,
@@ -136,7 +141,7 @@ def get_smtp_configuration_status() -> dict[str, Any]:
         "tls_enabled": bool(settings.SMTP_USE_TLS),
         "from_name": settings.SMTP_FROM_NAME,
         "sender_matches_username": sender_matches,
-        "masked_from_email": mask_email_address(normalized_from or settings.SMTP_FROM_EMAIL),
+        "masked_from_email": mask_email_address(normalized_from or sender_email),
     }
 
 
@@ -210,7 +215,7 @@ def build_email_status_summary(
             "can_resend": True,
             "message": (
                 sanitized_error
-                or "Your exam result was saved, but SMTP email configuration is incomplete."
+                or "Your exam result was saved, but email provider configuration is incomplete."
             ),
             "failure_reason": sanitized_error,
             "sent_at": None,
@@ -415,13 +420,86 @@ def _attempt_smtp_send(log: EmailDeliveryLog, pdf_bytes: bytes | None = None) ->
     settings = get_settings()
     if not settings.smtp_configured:
         missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
-        return False, f"SMTP configuration is incomplete ({missing})."
+        return False, f"Email configuration is incomplete ({missing})."
 
     try:
-        from_email = _validate_sender_email(settings.SMTP_FROM_EMAIL)
+        using_resend = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
+        from_email = _validate_sender_email(
+            settings.RESEND_FROM_EMAIL if using_resend else settings.SMTP_FROM_EMAIL
+        )
         to_email = validate_recipient_email(log.recipient_email)
     except ValueError as exc:
         return False, str(exc)
+
+    if using_resend:
+        attachments: list[dict[str, str]] = []
+        html_for_resend = log.body_html
+        match = _DATA_URI_IMG_RE.search(log.body_html)
+        if match:
+            try:
+                inline_png = base64.b64decode(match.group(1), validate=True)
+            except ValueError:
+                return False, "Inline progress chart image is not valid Base64."
+            html_for_resend = _DATA_URI_IMG_RE.sub(
+                'src="cid:studyguard_chart"', log.body_html, count=1
+            )
+            attachments.append(
+                {
+                    "filename": "progress_chart.png",
+                    "content": base64.b64encode(inline_png).decode("ascii"),
+                    "content_id": "studyguard_chart",
+                }
+            )
+        if pdf_bytes:
+            attachments.append(
+                {
+                    "filename": "EyeLock_Study_Report.pdf",
+                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
+                }
+            )
+
+        payload: dict[str, Any] = {
+            "from": from_email,
+            "to": [to_email],
+            "subject": log.subject_line,
+            "html": html_for_resend,
+            "text": log.body_text,
+        }
+        if attachments:
+            payload["attachments"] = attachments
+
+        try:
+            response = httpx.post(
+                "https://api.resend.com/emails",
+                headers={"Authorization": f"Bearer {settings.RESEND_API_KEY.strip()}"},
+                json=payload,
+                timeout=10.0,
+            )
+            if response.is_success:
+                return True, None
+
+            error_detail = ""
+            try:
+                response_data = response.json()
+                if isinstance(response_data, dict):
+                    error_detail = str(
+                        response_data.get("message") or response_data.get("error") or ""
+                    ).strip()
+            except ValueError:
+                pass
+            error = f"Resend API returned HTTP {response.status_code}"
+            if error_detail:
+                error = f"{error}: {_scrub_secrets(error_detail, settings)}"
+            logger.warning(
+                "Resend dispatch failed for %s: %s",
+                mask_email_address(to_email),
+                error,
+            )
+            return False, error
+        except httpx.HTTPError as exc:
+            err_msg = _scrub_secrets(str(exc), settings) or exc.__class__.__name__
+            logger.warning("Resend dispatch failed for %s: %s", mask_email_address(to_email), err_msg)
+            return False, f"Resend delivery error: {err_msg}"
 
     msg = EmailMessage()
     msg["Subject"] = log.subject_line
@@ -478,7 +556,7 @@ def _attempt_smtp_send(log: EmailDeliveryLog, pdf_bytes: bytes | None = None) ->
                 server.send_message(msg)
         return True, None
     except Exception as exc:
-        err_msg = _scrub_secrets(str(exc), settings) or "SMTP delivery error"
+        err_msg = _scrub_secrets(str(exc), settings) or "Email delivery error"
         logger.warning("SMTP dispatch failed for %s: %s", mask_email_address(to_email), err_msg)
         return False, err_msg
 
@@ -499,7 +577,7 @@ def _record_dispatch_outcome(
         log.next_retry_at = None
     else:
         log.retry_count += 1
-        log.last_error = _scrub_secrets(error, settings) or "SMTP delivery failed"
+        log.last_error = _scrub_secrets(error, settings) or "Email delivery failed"
         if log.retry_count >= log.max_retries:
             log.status = EmailDeliveryStatus.FAILED
             log.next_retry_at = None
@@ -525,7 +603,7 @@ def dispatch_email_log(
     if not settings.smtp_configured:
         missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
         log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
-        log.last_error = f"SMTP credentials are not configured in environment variables (missing: {missing})."
+        log.last_error = f"Email provider configuration is incomplete (missing: {missing})."
         db.commit()
         db.refresh(log)
         return log
@@ -555,7 +633,7 @@ async def dispatch_email_log_async(
     if not settings.smtp_configured:
         missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
         log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
-        log.last_error = f"SMTP credentials are not configured in environment variables (missing: {missing})."
+        log.last_error = f"Email provider configuration is incomplete (missing: {missing})."
         db.commit()
         db.refresh(log)
         return log

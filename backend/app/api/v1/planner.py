@@ -528,6 +528,28 @@ async def start_exam_attempt(
             num_questions=payload.num_questions,
         )
 
+    if len(items) < payload.num_questions:
+        fallback_items, _ = generate_fallback_topic_quiz(
+            subject_name=subj.name,
+            chapter_name=chapter,
+            topic_title=topic_hint,
+            num_questions=max(payload.num_questions, 20),
+        )
+        existing_questions = {item["question_text"].casefold() for item in items}
+        for item in fallback_items:
+            if item["question_text"].casefold() in existing_questions:
+                continue
+            items.append(item)
+            existing_questions.add(item["question_text"].casefold())
+            if len(items) >= payload.num_questions:
+                break
+
+    if len(items) < payload.num_questions:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Could not generate the requested number of exam questions.",
+        )
+
     attempt = ExamAttempt(
         student_id=student.id,
         subject_id=subj.id,
