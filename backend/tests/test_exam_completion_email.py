@@ -3,15 +3,17 @@ from email.parser import BytesParser
 import re
 import socketserver
 import threading
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 from uuid import UUID
 
 from sqlalchemy import select
 
-from app.core.config import get_settings
+from app.core.config import Settings, get_settings
 from app.models.academic import ExamAttempt, MockTestResult
 from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
 from app.models.user import StudentProfile
+from conftest import register_verified_student
 
 
 class _RecordingSmtpServer:
@@ -89,9 +91,9 @@ class _RecordingSmtpServer:
 
 
 def _register_student(client, email: str, name: str):
-    res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    data = register_verified_student(
+        client,
+        {
             "email": email,
             "password": "Password123!",
             "full_name": name,
@@ -100,8 +102,6 @@ def _register_student(client, email: str, name: str):
             "course": "Physics & Math",
         },
     )
-    assert res.status_code == 201
-    data = res.json()
     return data["access_token"], UUID(data["user"]["id"])
 
 
@@ -564,3 +564,100 @@ def test_verification_link_blocks_loopback_hosts(monkeypatch):
         assert "127.0.0.1" in str(exc)
 
     get_settings.cache_clear()
+
+
+def test_parent_verification_uses_saved_profile_email_not_unrelated_delivery(
+    client, db_session
+):
+    token, student_id = _register_student(
+        client, "recipient-check.student@example.com", "Recipient Check"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    saved_parent_email = "saved.parent@example.com"
+
+    profile_update = client.patch(
+        "/api/v1/student/profile",
+        headers=headers,
+        json={"parent_email": saved_parent_email},
+    )
+    assert profile_update.status_code == 200
+
+    db_session.add(
+        EmailDeliveryLog(
+            student_id=student_id,
+            recipient_email="verified_parent@example.com",
+            report_type=EmailReportType.QUIZ_RESULT,
+            subject_line="Unrelated delivery",
+            body_html="",
+            body_text="",
+            status=EmailDeliveryStatus.FAILED,
+            last_error="Unrelated delivery failure",
+        )
+    )
+    db_session.add(
+        EmailDeliveryLog(
+            student_id=student_id,
+            recipient_email="verified_parent@example.com",
+            report_type=EmailReportType.PARENT_VERIFICATION,
+            subject_line="Old parent verification",
+            body_html="",
+            body_text="",
+            status=EmailDeliveryStatus.FAILED,
+            last_error="Failure for an old recipient",
+        )
+    )
+    db_session.commit()
+
+    profile_before_send = client.get(
+        "/api/v1/student/profile", headers=headers
+    ).json()
+    assert profile_before_send["parent_email"] == saved_parent_email
+    assert profile_before_send["parent_email_status"] == "pending_verification"
+    assert profile_before_send["last_email_error"] is None
+    email_status_before_send = client.get(
+        "/api/v1/student/email-status", headers=headers
+    )
+    assert email_status_before_send.status_code == 200
+    assert email_status_before_send.json()["parent_email_status"] == "pending_verification"
+
+    settings = Settings(
+        _env_file=None,
+        PUBLIC_BACKEND_URL="https://api.eyelock.test",
+        SMTP_HOST="smtp.gmail.com",
+        SMTP_USERNAME="sender@gmail.com",
+        SMTP_PASSWORD="test_app_password_1234",
+        SMTP_FROM_EMAIL="sender@gmail.com",
+        SMTP_PORT=587,
+        SMTP_USE_TLS=True,
+    )
+    with (
+        patch("app.api.v1.student.get_settings", return_value=settings),
+        patch("app.services.email_service.get_settings", return_value=settings),
+        patch("app.services.email_service.smtplib.SMTP") as smtp,
+    ):
+        send_response = client.post(
+            "/api/v1/student/parent-email/send-verification",
+            headers=headers,
+        )
+
+    assert send_response.status_code == 200
+    assert send_response.json()["sent"] is True
+    sent_message = smtp.return_value.__enter__.return_value.send_message.call_args.args[0]
+    assert sent_message["To"] == saved_parent_email
+
+    verification_log = db_session.scalar(
+        select(EmailDeliveryLog)
+        .where(
+            EmailDeliveryLog.student_id == student_id,
+            EmailDeliveryLog.report_type == EmailReportType.PARENT_VERIFICATION,
+        )
+        .order_by(EmailDeliveryLog.created_at.desc())
+    )
+    assert verification_log is not None
+    assert verification_log.recipient_email == saved_parent_email
+
+    profile_after_send = client.get(
+        "/api/v1/student/profile", headers=headers
+    ).json()
+    assert profile_after_send["last_email_status"] == "sent"
+    assert profile_after_send["last_email_error"] is None

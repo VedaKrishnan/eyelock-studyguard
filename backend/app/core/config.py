@@ -34,17 +34,21 @@ class Settings(BaseSettings):
     OLLAMA_MODEL: str = "llama3.2:3b"
     OLLAMA_TIMEOUT_SECONDS: int = 180
 
-    SMTP_HOST: str = ""
+    SMTP_HOST: str = "smtp.gmail.com"
     SMTP_PORT: int = 587
     SMTP_USERNAME: str = ""
     SMTP_PASSWORD: str = ""
-    SMTP_FROM_EMAIL: str = "noreply@eyelock-studyguard.local"
+    SMTP_FROM_EMAIL: str = ""
     SMTP_FROM_NAME: str = "EyeLock StudyGuard"
     SMTP_USE_TLS: bool = True
+    SMTP_TIMEOUT_SECONDS: int = 10
     EMAIL_MAX_RETRIES: int = 3
     EMAIL_RETRY_BASE_SECONDS: int = 60
     RESEND_API_KEY: str = ""
-    RESEND_FROM_EMAIL: str = "onboarding@resend.dev"
+    RESEND_FROM_EMAIL: str = ""
+    RESEND_FALLBACK_ENABLED: bool = False
+    RESEND_FALLBACK_RECIPIENTS: str = ""
+    RESEND_TIMEOUT_SECONDS: int = 5
 
     FIREBASE_CREDENTIALS_PATH: str = ""
     ENABLE_BACKGROUND_SCHEDULER: bool = True
@@ -54,6 +58,13 @@ class Settings(BaseSettings):
     def validate_expire_minutes(cls, value: int) -> int:
         if value <= 0:
             raise ValueError("ACCESS_TOKEN_EXPIRE_MINUTES must be positive")
+        return value
+
+    @field_validator("SMTP_TIMEOUT_SECONDS", "RESEND_TIMEOUT_SECONDS")
+    @classmethod
+    def validate_email_timeout(cls, value: int) -> int:
+        if value <= 0:
+            raise ValueError("Email provider timeouts must be positive")
         return value
 
     @property
@@ -82,9 +93,6 @@ class Settings(BaseSettings):
 
     @property
     def smtp_missing_fields(self) -> List[str]:
-        if self.RESEND_API_KEY.strip() and self.RESEND_FROM_EMAIL.strip():
-            return []
-
         missing: List[str] = []
         host = self.SMTP_HOST.strip().lower()
         if not host:
@@ -112,6 +120,27 @@ class Settings(BaseSettings):
     @property
     def smtp_configured(self) -> bool:
         return len(self.smtp_missing_fields) == 0
+
+    @property
+    def resend_fallback_recipients(self) -> set[str]:
+        return {
+            recipient.strip().lower()
+            for recipient in self.RESEND_FALLBACK_RECIPIENTS.split(",")
+            if recipient.strip()
+        }
+
+    @property
+    def resend_fallback_configured(self) -> bool:
+        return bool(
+            self.RESEND_FALLBACK_ENABLED
+            and self.RESEND_API_KEY.strip()
+            and self.RESEND_FROM_EMAIL.strip()
+            and self.resend_fallback_recipients
+        )
+
+    @property
+    def email_delivery_configured(self) -> bool:
+        return self.smtp_configured or self.resend_fallback_configured
 
 
 @lru_cache

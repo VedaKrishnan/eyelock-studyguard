@@ -119,29 +119,28 @@ def get_smtp_configuration_status() -> dict[str, Any]:
     """Return non-sensitive email readiness status without exposing credentials."""
     settings = get_settings()
     missing = list(settings.smtp_missing_fields)
-    using_resend = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
-    sender_email = settings.RESEND_FROM_EMAIL if using_resend else settings.SMTP_FROM_EMAIL
-    sender_field = "RESEND_FROM_EMAIL" if using_resend else "SMTP_FROM_EMAIL"
     from_valid = True
     try:
-        normalized_from = _validate_sender_email(sender_email)
+        normalized_from = _validate_sender_email(settings.SMTP_FROM_EMAIL)
     except ValueError:
         normalized_from = ""
         from_valid = False
-        if sender_field not in missing:
-            missing.append(sender_field)
+        if "SMTP_FROM_EMAIL" not in missing:
+            missing.append("SMTP_FROM_EMAIL")
 
     username_clean = settings.SMTP_USERNAME.strip().lower()
-    sender_matches = not using_resend and bool(username_clean) and (normalized_from == username_clean)
+    sender_matches = bool(username_clean) and normalized_from == username_clean
     configured = len(missing) == 0 and from_valid
     return {
         "configured": configured,
+        "email_delivery_configured": settings.email_delivery_configured,
+        "resend_fallback_configured": settings.resend_fallback_configured,
         "missing_fields": missing,
         "port": settings.SMTP_PORT,
-        "tls_enabled": bool(settings.SMTP_USE_TLS),
+        "tls_enabled": bool(settings.SMTP_USE_TLS or settings.SMTP_PORT == 587),
         "from_name": settings.SMTP_FROM_NAME,
         "sender_matches_username": sender_matches,
-        "masked_from_email": mask_email_address(normalized_from or sender_email),
+        "masked_from_email": mask_email_address(normalized_from or settings.SMTP_FROM_EMAIL),
     }
 
 
@@ -416,90 +415,158 @@ def build_pdf_for_email_log(db: Session, log: EmailDeliveryLog) -> bytes:
     return pdf_bytes
 
 
-def _attempt_smtp_send(log: EmailDeliveryLog, pdf_bytes: bytes | None = None) -> tuple[bool, str | None]:
+def _attempt_smtp_send(
+    log: EmailDeliveryLog,
+    pdf_bytes: bytes | None = None,
+    *,
+    log_errors: bool = True,
+) -> tuple[bool, str | None]:
+    """Deliver over SMTP first; use Resend only when explicitly configured and permitted."""
     settings = get_settings()
-    if not settings.smtp_configured:
-        missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
-        return False, f"Email configuration is incomplete ({missing})."
-
     try:
-        using_resend = bool(settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip())
-        from_email = _validate_sender_email(
-            settings.RESEND_FROM_EMAIL if using_resend else settings.SMTP_FROM_EMAIL
-        )
         to_email = validate_recipient_email(log.recipient_email)
     except ValueError as exc:
         return False, str(exc)
 
-    if using_resend:
-        attachments: list[dict[str, str]] = []
-        html_for_resend = log.body_html
-        match = _DATA_URI_IMG_RE.search(log.body_html)
-        if match:
-            try:
-                inline_png = base64.b64decode(match.group(1), validate=True)
-            except ValueError:
-                return False, "Inline progress chart image is not valid Base64."
-            html_for_resend = _DATA_URI_IMG_RE.sub(
-                'src="cid:studyguard_chart"', log.body_html, count=1
-            )
-            attachments.append(
-                {
-                    "filename": "progress_chart.png",
-                    "content": base64.b64encode(inline_png).decode("ascii"),
-                    "content_id": "studyguard_chart",
-                }
-            )
-        if pdf_bytes:
-            attachments.append(
-                {
-                    "filename": "EyeLock_Study_Report.pdf",
-                    "content": base64.b64encode(pdf_bytes).decode("ascii"),
-                }
-            )
+    if settings.smtp_configured:
+        sent, smtp_error = _attempt_smtp_provider_send(
+            log,
+            to_email,
+            pdf_bytes,
+            log_errors=log_errors,
+        )
+        if sent:
+            return True, None
+        smtp_error = smtp_error or "SMTP delivery failed."
+    else:
+        missing = ", ".join(settings.smtp_missing_fields) or "SMTP_FROM_EMAIL"
+        smtp_error = f"SMTP configuration is incomplete (missing: {missing})."
 
-        payload: dict[str, Any] = {
-            "from": from_email,
-            "to": [to_email],
-            "subject": log.subject_line,
-            "html": html_for_resend,
-            "text": log.body_text,
-        }
-        if attachments:
-            payload["attachments"] = attachments
+    if not settings.RESEND_FALLBACK_ENABLED:
+        return False, smtp_error
+    if not settings.resend_fallback_configured:
+        return False, (
+            f"{smtp_error} Resend fallback is enabled but is missing its API key, sender, "
+            "or recipient allowlist."
+        )
+    if (
+        "*" not in settings.resend_fallback_recipients
+        and to_email not in settings.resend_fallback_recipients
+    ):
+        return False, f"{smtp_error} Resend fallback is not permitted for this recipient."
 
+    resend_sent, resend_error = _attempt_resend_send(
+        log,
+        to_email,
+        pdf_bytes,
+        log_errors=log_errors,
+    )
+    if resend_sent:
+        return True, None
+    return False, f"{smtp_error} {resend_error or 'Resend fallback delivery failed.'}"
+
+
+def _attempt_resend_send(
+    log: EmailDeliveryLog,
+    to_email: str,
+    pdf_bytes: bytes | None,
+    *,
+    log_errors: bool,
+) -> tuple[bool, str | None]:
+    settings = get_settings()
+    try:
+        from_email = _validate_sender_email(settings.RESEND_FROM_EMAIL)
+    except ValueError:
+        return False, "Resend fallback sender configuration is invalid."
+
+    attachments: list[dict[str, str]] = []
+    html_for_resend = log.body_html
+    match = _DATA_URI_IMG_RE.search(log.body_html)
+    if match:
         try:
-            response = httpx.post(
-                "https://api.resend.com/emails",
-                headers={"Authorization": f"Bearer {settings.RESEND_API_KEY.strip()}"},
-                json=payload,
-                timeout=10.0,
-            )
-            if response.is_success:
-                return True, None
+            inline_png = base64.b64decode(match.group(1), validate=True)
+        except ValueError:
+            return False, "Inline progress chart image is not valid Base64."
+        html_for_resend = _DATA_URI_IMG_RE.sub(
+            'src="cid:studyguard_chart"', log.body_html, count=1
+        )
+        attachments.append(
+            {
+                "filename": "progress_chart.png",
+                "content": base64.b64encode(inline_png).decode("ascii"),
+                "content_id": "studyguard_chart",
+            }
+        )
+    if pdf_bytes:
+        attachments.append(
+            {
+                "filename": "EyeLock_Study_Report.pdf",
+                "content": base64.b64encode(pdf_bytes).decode("ascii"),
+            }
+        )
 
-            error_detail = ""
-            try:
-                response_data = response.json()
-                if isinstance(response_data, dict):
-                    error_detail = str(
-                        response_data.get("message") or response_data.get("error") or ""
-                    ).strip()
-            except ValueError:
-                pass
-            error = f"Resend API returned HTTP {response.status_code}"
-            if error_detail:
-                error = f"{error}: {_scrub_secrets(error_detail, settings)}"
+    payload: dict[str, Any] = {
+        "from": from_email,
+        "to": [to_email],
+        "subject": log.subject_line,
+        "html": html_for_resend,
+        "text": log.body_text,
+    }
+    if attachments:
+        payload["attachments"] = attachments
+
+    try:
+        response = httpx.post(
+            "https://api.resend.com/emails",
+            headers={"Authorization": f"Bearer {settings.RESEND_API_KEY.strip()}"},
+            json=payload,
+            timeout=settings.RESEND_TIMEOUT_SECONDS,
+        )
+        if response.is_success:
+            return True, None
+
+        error_detail = ""
+        try:
+            response_data = response.json()
+            if isinstance(response_data, dict):
+                error_detail = str(
+                    response_data.get("message") or response_data.get("error") or ""
+                ).strip()
+        except ValueError:
+            pass
+        error = f"Resend API returned HTTP {response.status_code}"
+        if error_detail:
+            error = f"{error}: {_scrub_secrets(error_detail, settings)}"
+        if log_errors:
             logger.warning(
-                "Resend dispatch failed for %s: %s",
+                "Resend fallback failed for %s: %s",
                 mask_email_address(to_email),
                 error,
             )
-            return False, error
-        except httpx.HTTPError as exc:
-            err_msg = _scrub_secrets(str(exc), settings) or exc.__class__.__name__
-            logger.warning("Resend dispatch failed for %s: %s", mask_email_address(to_email), err_msg)
-            return False, f"Resend delivery error: {err_msg}"
+        return False, error
+    except httpx.HTTPError as exc:
+        err_msg = _scrub_secrets(str(exc), settings) or exc.__class__.__name__
+        if log_errors:
+            logger.warning(
+                "Resend fallback failed for %s: %s",
+                mask_email_address(to_email),
+                err_msg,
+            )
+        return False, f"Resend fallback delivery error: {err_msg}"
+
+
+def _attempt_smtp_provider_send(
+    log: EmailDeliveryLog,
+    to_email: str,
+    pdf_bytes: bytes | None,
+    *,
+    log_errors: bool,
+) -> tuple[bool, str | None]:
+    settings = get_settings()
+    try:
+        from_email = _validate_sender_email(settings.SMTP_FROM_EMAIL)
+    except ValueError:
+        return False, "SMTP sender configuration is invalid."
 
     msg = EmailMessage()
     msg["Subject"] = log.subject_line
@@ -512,10 +579,12 @@ def _attempt_smtp_send(log: EmailDeliveryLog, pdf_bytes: bytes | None = None) ->
     match = _DATA_URI_IMG_RE.search(log.body_html)
     if match:
         try:
-            inline_png = base64.b64decode(match.group(1))
-            html_for_smtp = _DATA_URI_IMG_RE.sub('src="cid:studyguard_chart"', log.body_html, count=1)
-        except Exception:
-            inline_png = None
+            inline_png = base64.b64decode(match.group(1), validate=True)
+        except ValueError:
+            return False, "Inline progress chart image is not valid Base64."
+        html_for_smtp = _DATA_URI_IMG_RE.sub(
+            'src="cid:studyguard_chart"', log.body_html, count=1
+        )
 
     msg.add_alternative(html_for_smtp, subtype="html")
     if inline_png:
@@ -539,25 +608,40 @@ def _attempt_smtp_send(log: EmailDeliveryLog, pdf_bytes: bytes | None = None) ->
     try:
         username = settings.SMTP_USERNAME.strip()
         password = _effective_smtp_password(settings)
-        if settings.SMTP_PORT == 465 and not settings.SMTP_USE_TLS:
-            with smtplib.SMTP_SSL(settings.SMTP_HOST.strip(), settings.SMTP_PORT, timeout=15) as server:
+        smtp_host = settings.SMTP_HOST.strip()
+        starttls_enabled = settings.SMTP_USE_TLS or settings.SMTP_PORT == 587
+        if settings.SMTP_PORT == 465:
+            with smtplib.SMTP_SSL(
+                smtp_host,
+                settings.SMTP_PORT,
+                timeout=settings.SMTP_TIMEOUT_SECONDS,
+            ) as server:
                 server.ehlo()
                 if username:
                     server.login(username, password)
                 server.send_message(msg)
         else:
-            with smtplib.SMTP(settings.SMTP_HOST.strip(), settings.SMTP_PORT, timeout=15) as server:
+            with smtplib.SMTP(
+                smtp_host,
+                settings.SMTP_PORT,
+                timeout=settings.SMTP_TIMEOUT_SECONDS,
+            ) as server:
                 server.ehlo()
-                if settings.SMTP_USE_TLS:
+                if starttls_enabled:
                     server.starttls()
                     server.ehlo()
                 if username:
                     server.login(username, password)
                 server.send_message(msg)
         return True, None
-    except Exception as exc:
+    except (OSError, smtplib.SMTPException, ValueError) as exc:
         err_msg = _scrub_secrets(str(exc), settings) or "Email delivery error"
-        logger.warning("SMTP dispatch failed for %s: %s", mask_email_address(to_email), err_msg)
+        if log_errors:
+            logger.warning(
+                "SMTP dispatch failed for %s: %s",
+                mask_email_address(to_email),
+                err_msg,
+            )
         return False, err_msg
 
 
@@ -600,10 +684,10 @@ def dispatch_email_log(
     settings = get_settings()
     now = datetime.now(timezone.utc)
 
-    if not settings.smtp_configured:
-        missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
+    if not settings.email_delivery_configured:
+        missing = ", ".join(settings.smtp_missing_fields) or "SMTP configuration"
         log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
-        log.last_error = f"Email provider configuration is incomplete (missing: {missing})."
+        log.last_error = f"Email delivery configuration is incomplete (missing: {missing})."
         db.commit()
         db.refresh(log)
         return log
@@ -624,16 +708,16 @@ async def dispatch_email_log_async(
     log: EmailDeliveryLog,
     pdf_bytes: bytes | None = None,
     *,
-    inline_retry_on_transient: bool = True,
+    inline_retry_on_transient: bool = False,
 ) -> EmailDeliveryLog:
-    """Asynchronous non-blocking SMTP dispatch helper with safe transient retry."""
+    """Dispatch email without blocking the event loop; scheduled retries handle failures."""
     settings = get_settings()
     now = datetime.now(timezone.utc)
 
-    if not settings.smtp_configured:
-        missing = ", ".join(settings.smtp_missing_fields) or "SMTP_HOST"
+    if not settings.email_delivery_configured:
+        missing = ", ".join(settings.smtp_missing_fields) or "SMTP configuration"
         log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
-        log.last_error = f"Email provider configuration is incomplete (missing: {missing})."
+        log.last_error = f"Email delivery configuration is incomplete (missing: {missing})."
         db.commit()
         db.refresh(log)
         return log
@@ -1804,6 +1888,8 @@ def verify_parent_email_with_code(
 STUDENT_OTP_TTL_SECONDS = 300
 STUDENT_OTP_RESEND_COOLDOWN_SECONDS = 60
 STUDENT_OTP_MAX_ATTEMPTS = 5
+STUDENT_OTP_MAX_RESENDS = 5
+STUDENT_OTP_RESEND_WINDOW_SECONDS = 3600
 
 
 async def _send_user_security_otp_async(
@@ -1816,8 +1902,9 @@ async def _send_user_security_otp_async(
     title: str,
     subtitle: str,
     notes: str,
+    source_type: str,
 ) -> EmailDeliveryLog:
-    """Generate a 6-digit OTP (5-min TTL), store only its HMAC hash, and dispatch via SMTP."""
+    """Generate an OTP, store only its HMAC, and keep the email body out of persistent logs."""
     normalized_email = validate_recipient_email(user.email)
     otp_code = f"{secrets.randbelow(900000) + 100000}"
     now = datetime.now(timezone.utc)
@@ -1853,9 +1940,35 @@ async def _send_user_security_otp_async(
         notes=notes,
     )
 
-    settings = get_settings()
     log = EmailDeliveryLog(
         parent_id=user.id if user.role == UserRole.PARENT else None,
+        student_id=user.id,
+        recipient_email=normalized_email,
+        report_type=report_type,
+        subject_line=subject_line,
+        body_html="Security-code email body redacted.",
+        body_text="Security-code email body redacted.",
+        status=EmailDeliveryStatus.PENDING,
+        max_retries=0,
+        dedup_key=f"{purpose}:{user.id}:{int(now.timestamp())}"[:180],
+        source_type=source_type,
+        has_pdf_attachment=False,
+    )
+    db.add(log)
+    db.commit()
+    db.refresh(log)
+
+    settings = get_settings()
+    if not settings.email_delivery_configured:
+        log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
+        missing = ", ".join(settings.smtp_missing_fields) or "SMTP configuration"
+        log.last_error = f"Email delivery configuration is incomplete (missing: {missing})."
+        db.commit()
+        db.refresh(log)
+        return log
+
+    outgoing_email = EmailDeliveryLog(
+        parent_id=log.parent_id,
         student_id=user.id,
         recipient_email=normalized_email,
         report_type=report_type,
@@ -1863,22 +1976,31 @@ async def _send_user_security_otp_async(
         body_html=body_html,
         body_text=body_text,
         status=EmailDeliveryStatus.PENDING,
-        max_retries=settings.EMAIL_MAX_RETRIES,
-        dedup_key=f"{purpose}:{user.id}:{int(now.timestamp())}"[:180],
-        source_type=report_type.value,
+        max_retries=0,
         has_pdf_attachment=False,
     )
-    db.add(log)
+    sent, error = await asyncio.to_thread(
+        _attempt_smtp_send,
+        outgoing_email,
+        None,
+        log_errors=False,
+    )
+    log.status = EmailDeliveryStatus.SENT if sent else EmailDeliveryStatus.FAILED
+    log.sent_at = datetime.now(timezone.utc) if sent else None
+    safe_error = _scrub_secrets(error, settings)
+    if otp_code and otp_code in safe_error:
+        safe_error = safe_error.replace(otp_code, "[REDACTED]")
+    log.last_error = None if sent else (safe_error or "Email delivery failed.")
     db.commit()
     db.refresh(log)
-
-    return await dispatch_email_log_async(db, log, pdf_bytes=None)
+    return log
 
 
 async def send_student_registration_otp_async(
     db: Session,
     *,
     student: User,
+    is_resend: bool = False,
 ) -> EmailDeliveryLog:
     """Generate a 6-digit registration OTP (5-minute TTL) and email it without logging plaintext OTP."""
     return await _send_user_security_otp_async(
@@ -1892,6 +2014,9 @@ async def send_student_registration_otp_async(
         notes=(
             "This code expires in 5 minutes and can only be used once. "
             "If you did not request an EyeLock StudyGuard account, you can ignore this email."
+        ),
+        source_type=(
+            "student_registration_resend" if is_resend else "student_registration"
         ),
     )
 
@@ -1914,6 +2039,7 @@ async def send_password_reset_otp_async(
             "This code expires in 5 minutes and revokes all active login sessions once used. "
             "If you did not request a password reset, you can safely ignore this email."
         ),
+        source_type="password_reset_otp",
     )
 
 
@@ -1961,135 +2087,3 @@ def verify_parent_email_with_link_token(db: Session, *, token: str) -> StudentPr
     db.commit()
     db.refresh(profile)
     return profile
-
-
-STUDENT_OTP_TTL_SECONDS = 300
-STUDENT_OTP_RESEND_COOLDOWN_SECONDS = 60
-STUDENT_OTP_MAX_ATTEMPTS = 5
-
-
-async def _send_user_security_otp_async(
-    db: Session,
-    *,
-    user: User,
-    purpose: str,
-    report_type: EmailReportType,
-    subject_line: str,
-    title: str,
-    subtitle: str,
-    notes: str,
-) -> EmailDeliveryLog:
-    """Generate a 6-digit OTP (5-min TTL), store only its HMAC hash, and dispatch via SMTP."""
-    normalized_email = validate_recipient_email(user.email)
-    otp_code = f"{secrets.randbelow(900000) + 100000}"
-    now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(seconds=STUDENT_OTP_TTL_SECONDS)
-
-    context = f"{purpose}:{user.id}:{normalized_email}"
-    otp_hash = _hash_verification_secret(otp_code, context=context)
-    if purpose == "password-reset":
-        user.password_reset_otp_hash = otp_hash
-        user.password_reset_otp_expires_at = expires_at
-        user.password_reset_otp_attempts = 0
-        user.password_reset_last_sent_at = now
-    else:
-        user.email_otp_hash = otp_hash
-        user.email_otp_expires_at = expires_at
-        user.email_otp_attempts = 0
-        user.email_otp_last_sent_at = now
-    db.commit()
-    db.refresh(user)
-
-    metrics = [
-        ("Account Holder", user.full_name),
-        ("Account Email", mask_email_address(normalized_email) or normalized_email),
-        ("Verification Code (OTP)", otp_code),
-        ("Code Expires In", "5 minutes"),
-    ]
-    rows_html, rows_text = _format_metrics_rows(metrics)
-    body_html, body_text = _build_email_shell(
-        title=title,
-        subtitle=subtitle,
-        rows_html=rows_html,
-        rows_text=rows_text,
-        notes=notes,
-    )
-
-    settings = get_settings()
-    log = EmailDeliveryLog(
-        parent_id=user.id if user.role == UserRole.PARENT else None,
-        student_id=user.id,
-        recipient_email=normalized_email,
-        report_type=report_type,
-        subject_line=subject_line,
-        body_html=body_html,
-        body_text=body_text,
-        status=EmailDeliveryStatus.PENDING,
-        max_retries=settings.EMAIL_MAX_RETRIES,
-        dedup_key=f"{purpose}:{user.id}:{int(now.timestamp())}"[:180],
-        source_type=report_type.value,
-        has_pdf_attachment=False,
-    )
-    db.add(log)
-    db.commit()
-    db.refresh(log)
-
-    return await dispatch_email_log_async(db, log, pdf_bytes=None)
-
-
-async def send_student_registration_otp_async(
-    db: Session,
-    *,
-    student: User,
-) -> EmailDeliveryLog:
-    """Generate a 6-digit registration OTP (5-minute TTL) and email it without logging plaintext OTP."""
-    return await _send_user_security_otp_async(
-        db,
-        user=student,
-        purpose="student-register",
-        report_type=EmailReportType.STUDENT_VERIFICATION,
-        subject_line="EyeLock StudyGuard \u2013 Student Registration Verification Code",
-        title="Verify Your Student Account",
-        subtitle="Use this 6-digit one-time code to activate your EyeLock StudyGuard student account.",
-        notes=(
-            "This code expires in 5 minutes and can only be used once. "
-            "If you did not request an EyeLock StudyGuard account, you can ignore this email."
-        ),
-    )
-
-
-async def send_password_reset_otp_async(
-    db: Session,
-    *,
-    user: User,
-) -> EmailDeliveryLog:
-    """Generate a 6-digit password reset OTP (5-minute TTL) and email it without logging plaintext OTP."""
-    return await _send_user_security_otp_async(
-        db,
-        user=user,
-        purpose="password-reset",
-        report_type=EmailReportType.PASSWORD_RESET,
-        subject_line="EyeLock StudyGuard \u2013 Password Reset Verification Code",
-        title="Reset Your Account Password",
-        subtitle="Use this 6-digit one-time code to reset your EyeLock StudyGuard password.",
-        notes=(
-            "This code expires in 5 minutes and revokes all active login sessions once used. "
-            "If you did not request a password reset, you can safely ignore this email."
-        ),
-    )
-
-
-def hash_user_security_otp(*, purpose: str, user_id: UUID, email: str, code: str) -> str:
-    """Compute keyed HMAC hash for student registration or password reset OTP comparison."""
-    normalized_email = validate_recipient_email(email)
-    return _hash_verification_secret(code.strip(), context=f"{purpose}:{user_id}:{normalized_email}")
-
-
-def hash_student_registration_otp(*, student_id: UUID, email: str, code: str) -> str:
-    """Compute keyed HMAC hash for student registration OTP comparison."""
-    return hash_user_security_otp(
-        purpose="student-register",
-        user_id=student_id,
-        email=email,
-        code=code,
-    )

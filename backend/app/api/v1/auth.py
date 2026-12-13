@@ -15,6 +15,7 @@ from app.schemas.auth import (
     DeviceTokenRegisterRequest,
     FirebaseVerifyRequest,
     FirebaseVerifyResponse,
+    FirebaseStudentRegisterRequest,
     ForgotPasswordOtpRequest,
     ForgotPasswordResetRequest,
     LoginRequest,
@@ -26,6 +27,7 @@ from app.schemas.auth import (
     StudentOtpResendRequest,
     StudentOtpVerifyRequest,
     StudentRegisterRequest,
+    StudentRegistrationResponse,
     ThemePreferenceUpdateRequest,
     UserOut,
     WebAuthnLoginOptionsRequest,
@@ -39,7 +41,7 @@ from app.services.auth_service import (
     delete_user_account_permanently,
     logout_user_all_devices,
     register_parent,
-    register_student,
+    register_firebase_student,
     request_password_reset_otp_async,
     request_student_registration_otp_async,
     resend_student_registration_otp_async,
@@ -65,27 +67,54 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 
 @router.post("/student/register", response_model=AuthTokenResponse, status_code=status.HTTP_201_CREATED)
-def student_register(payload: StudentRegisterRequest, db: Session = Depends(get_db)):
-    """Register a new student user."""
-    return register_student(db, payload)
+def student_register():
+    """Reject the legacy unverified registration flow."""
+    raise HTTPException(
+        status_code=status.HTTP_410_GONE,
+        detail="Student registration now requires Firebase email verification.",
+    )
 
 
-@router.post("/student/register/request-otp", response_model=StudentOtpPendingResponse, status_code=status.HTTP_200_OK)
-async def student_register_request_otp(payload: StudentRegisterRequest, db: Session = Depends(get_db)):
-    """Register a pending student user and send a 6-digit OTP to their email."""
+@router.post("/student/register/firebase", response_model=StudentRegistrationResponse, status_code=status.HTTP_201_CREATED)
+def student_register_with_firebase(
+    payload: FirebaseStudentRegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """Create a pending student profile for an identity authenticated by Firebase."""
+    claims = verify_firebase_id_token(payload.id_token)
+    return register_firebase_student(db, payload, claims)
+
+
+@router.post("/student/register/request-otp", response_model=StudentOtpPendingResponse)
+async def student_registration_request_otp(
+    payload: StudentRegisterRequest,
+    db: Session = Depends(get_db),
+):
+    """Create a pending student registration and email a one-time verification code."""
     return await request_student_registration_otp_async(db, payload)
 
 
-@router.post("/student/register/resend-otp", response_model=StudentOtpPendingResponse, status_code=status.HTTP_200_OK)
-async def student_register_resend_otp(payload: StudentOtpResendRequest, db: Session = Depends(get_db)):
-    """Resend a fresh 6-digit registration OTP with cooldown enforcement."""
+@router.post("/student/register/resend-otp", response_model=StudentOtpPendingResponse)
+async def student_registration_resend_otp(
+    payload: StudentOtpResendRequest,
+    db: Session = Depends(get_db),
+):
+    """Send a replacement code to a pending student within resend limits."""
     return await resend_student_registration_otp_async(db, payload.email)
 
 
-@router.post("/student/register/verify-otp", response_model=AuthTokenResponse, status_code=status.HTTP_200_OK)
-def student_register_verify_otp(payload: StudentOtpVerifyRequest, db: Session = Depends(get_db)):
-    """Verify the 6-digit email OTP, activate the student account, and return a session token."""
-    return verify_student_registration_otp(db, email=payload.email, code=payload.code)
+@router.post("/student/register/verify-otp", response_model=AuthTokenResponse)
+def student_registration_verify_otp(
+    payload: StudentOtpVerifyRequest,
+    db: Session = Depends(get_db),
+):
+    """Verify a student registration code and only then activate its Firebase identity."""
+    return verify_student_registration_otp(
+        db,
+        email=payload.email,
+        code=payload.code,
+        password=payload.password,
+    )
 
 
 @router.post("/forgot-password/request-otp", response_model=StudentOtpPendingResponse, status_code=status.HTTP_200_OK)
@@ -183,12 +212,31 @@ def verify_firebase_token(
     uid = str(claims.get("uid") or claims.get("sub") or "")
     email = claims.get("email")
     email_verified = bool(claims.get("email_verified", False))
+    if not email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Please verify your email using the Firebase link before logging in.",
+        )
 
     linked_user = None
     jwt_token = None
-    if email and email_verified:
+    if email:
         user = db.scalar(select(User).where(User.email == str(email).lower()))
-        if user is not None and user.is_active:
+        if user is not None and user.role == UserRole.STUDENT and not user.email_verified:
+            if user.email_otp_hash is not None or user.email_otp_last_sent_at is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Please verify your student registration using the email code.",
+                )
+            user.email_verified = True
+            user.is_active = True
+            user.email_otp_hash = None
+            user.email_otp_expires_at = None
+            user.email_otp_attempts = 0
+            user.email_otp_last_sent_at = None
+            db.commit()
+            db.refresh(user)
+        if user is not None and user.is_active and user.email_verified:
             linked_user = UserOut.model_validate(user)
             jwt_token = create_access_token(user.id, user.role.value, token_version=user.token_version)
 

@@ -49,18 +49,18 @@ def check_smtp_connectivity() -> int:
         print(f"Missing Fields       : {', '.join(status['missing_fields'])}")
         return 2
 
-    if settings.RESEND_API_KEY.strip() and settings.RESEND_FROM_EMAIL.strip():
-        print("\nResend API is configured; SMTP connectivity check skipped.")
-        return 0
-
     if not status.get("sender_matches_username", True):
         print("Warning: SMTP_FROM_EMAIL does not match SMTP_USERNAME; Gmail may rewrite or reject sender.")
 
     print("\nConnecting to SMTP server with STARTTLS...")
     try:
-        with smtplib.SMTP(settings.SMTP_HOST.strip(), settings.SMTP_PORT, timeout=20) as server:
+        with smtplib.SMTP(
+            settings.SMTP_HOST.strip(),
+            settings.SMTP_PORT,
+            timeout=settings.SMTP_TIMEOUT_SECONDS,
+        ) as server:
             server.ehlo()
-            if settings.SMTP_USE_TLS:
+            if settings.SMTP_USE_TLS or settings.SMTP_PORT == 587:
                 server.starttls()
                 server.ehlo()
                 print("STARTTLS handshake   : SUCCESS")

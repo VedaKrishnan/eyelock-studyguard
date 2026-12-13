@@ -7,6 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.api.v1.router import api_router
 from app.core.config import get_settings
 from app.core.scheduler import email_retry_loop
+from app.services.email_service import get_smtp_configuration_status
 
 
 @asynccontextmanager
@@ -42,11 +43,14 @@ def create_app() -> FastAPI:
 
     @app.get("/health", tags=["health"])
     def health_check():
+        smtp_status = get_smtp_configuration_status()
         return {
             "status": "ok",
             "app": settings.APP_NAME,
             "ollama_model": settings.OLLAMA_MODEL,
-            "smtp_configured": settings.smtp_configured,
+            "smtp_configured": smtp_status["configured"],
+            "email_delivery_configured": settings.email_delivery_configured,
+            "resend_fallback_configured": settings.resend_fallback_configured,
         }
 
     return app

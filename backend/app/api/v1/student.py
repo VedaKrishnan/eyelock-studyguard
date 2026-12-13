@@ -13,7 +13,7 @@ from app.core.security import require_student
 from app.models.academic import ExamSchedule, StudyTask, Subject, TaskStatus, Topic
 from app.models.chat import ChatMessage
 from app.models.learning import LearningMaterial
-from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus
+from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
 from app.models.quiz import Quiz
 from app.models.session import (
     AttentionSample,
@@ -98,15 +98,32 @@ def _linked_parents_for_student(db: Session, student_id: UUID) -> list[LinkedAcc
     return results
 
 
+def _latest_parent_email_verification_log(
+    db: Session,
+    student_id: UUID,
+    parent_email: str | None,
+) -> EmailDeliveryLog | None:
+    normalized_parent_email = (parent_email or "").strip().lower()
+    if not normalized_parent_email:
+        return None
+    return db.scalar(
+        select(EmailDeliveryLog)
+        .where(
+            EmailDeliveryLog.student_id == student_id,
+            EmailDeliveryLog.report_type == EmailReportType.PARENT_VERIFICATION,
+            func.lower(EmailDeliveryLog.recipient_email) == normalized_parent_email,
+        )
+        .order_by(EmailDeliveryLog.created_at.desc())
+    )
+
+
 def _build_student_profile_out(
     db: Session, student: User, profile: StudentProfile
 ) -> StudentProfileOut:
-    latest_log = db.scalar(
-        select(EmailDeliveryLog)
-        .where(EmailDeliveryLog.student_id == student.id)
-        .order_by(EmailDeliveryLog.created_at.desc())
+    latest_verification_log = _latest_parent_email_verification_log(
+        db, student.id, profile.parent_email
     )
-    badge = compute_parent_email_status_label(profile, latest_log)
+    badge = compute_parent_email_status_label(profile, latest_verification_log)
     return StudentProfileOut(
         user=UserOut.model_validate(student),
         education_level=profile.education_level,
@@ -119,14 +136,29 @@ def _build_student_profile_out(
         parent_email_verified_at=profile.parent_email_verified_at,
         parent_email_status=badge,
         parent_email_last_sent_at=profile.parent_email_last_sent_at,
-        last_email_status=latest_log.status.value if latest_log is not None else None,
-        last_email_sent_at=(
-            (latest_log.sent_at or latest_log.created_at) if latest_log is not None else None
+        last_email_status=(
+            latest_verification_log.status.value
+            if latest_verification_log is not None
+            else None
         ),
-        last_email_error=latest_log.last_error if latest_log is not None else None,
-        last_email_log_id=latest_log.id if latest_log is not None else None,
+        last_email_sent_at=(
+            (latest_verification_log.sent_at or latest_verification_log.created_at)
+            if latest_verification_log is not None
+            else None
+        ),
+        last_email_error=(
+            latest_verification_log.last_error
+            if latest_verification_log is not None
+            else None
+        ),
+        last_email_log_id=(
+            latest_verification_log.id
+            if latest_verification_log is not None
+            else None
+        ),
         last_email_can_resend=(
-            latest_log is not None and latest_log.status != EmailDeliveryStatus.SENT
+            latest_verification_log is not None
+            and latest_verification_log.status != EmailDeliveryStatus.SENT
         ),
         daily_study_goal_minutes=profile.daily_study_goal_minutes,
         alert_sound_enabled=profile.alert_sound_enabled,
@@ -378,7 +410,10 @@ def get_student_email_status(
             .limit(20)
         ).all()
     )
-    badge = compute_parent_email_status_label(profile, logs[0] if logs else None)
+    badge = compute_parent_email_status_label(
+        profile,
+        _latest_parent_email_verification_log(db, student.id, profile.parent_email),
+    )
     return StudentEmailStatusOut(
         smtp=SmtpConfigurationStatusOut(**smtp_info),
         parent_email_configured=pe_configured,
@@ -536,7 +571,10 @@ def get_student_email_status(
             .limit(20)
         ).all()
     )
-    badge = compute_parent_email_status_label(profile, logs[0] if logs else None)
+    badge = compute_parent_email_status_label(
+        profile,
+        _latest_parent_email_verification_log(db, student.id, profile.parent_email),
+    )
     return StudentEmailStatusOut(
         smtp=SmtpConfigurationStatusOut(**smtp_info),
         parent_email_configured=pe_configured,
