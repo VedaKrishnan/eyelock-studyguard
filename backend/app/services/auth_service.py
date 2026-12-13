@@ -1,25 +1,29 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hmac
 
 from fastapi import HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import create_access_token, hash_password, verify_password
-from app.models.notification import EmailDeliveryStatus
+from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
 from app.models.user import DeviceToken, ParentStudentLink, StudentProfile, User, UserRole
 from app.schemas.auth import (
     AuthTokenResponse,
+    FirebaseStudentRegisterRequest,
     LoginRequest,
     ParentRegisterRequest,
     StudentOtpPendingResponse,
+    StudentRegistrationResponse,
     StudentRegisterRequest,
     UserOut,
 )
 from app.services.email_service import (
     STUDENT_OTP_MAX_ATTEMPTS,
+    STUDENT_OTP_MAX_RESENDS,
     STUDENT_OTP_RESEND_COOLDOWN_SECONDS,
+    STUDENT_OTP_RESEND_WINDOW_SECONDS,
     STUDENT_OTP_TTL_SECONDS,
     hash_student_registration_otp,
     hash_user_security_otp,
@@ -27,6 +31,7 @@ from app.services.email_service import (
     send_password_reset_otp_async,
     send_student_registration_otp_async,
 )
+from app.services.fcm_service import create_or_activate_firebase_student
 
 
 def register_student(db: Session, payload: StudentRegisterRequest) -> AuthTokenResponse:
@@ -66,6 +71,87 @@ def register_student(db: Session, payload: StudentRegisterRequest) -> AuthTokenR
 
     token = create_access_token(user.id, user.role.value, token_version=user.token_version)
     return AuthTokenResponse(access_token=token, user=UserOut.model_validate(user))
+
+
+def register_firebase_student(
+    db: Session,
+    payload: FirebaseStudentRegisterRequest,
+    claims: dict[str, object],
+) -> StudentRegistrationResponse:
+    """Create or refresh a student profile linked to a Firebase email identity."""
+    firebase_email = str(claims.get("email") or "").strip().lower()
+    if not firebase_email or firebase_email != str(payload.email).strip().lower():
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Firebase account email does not match the registration email.",
+        )
+    if not claims.get("uid") and not claims.get("sub"):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Firebase identity token has no user identifier.",
+        )
+
+    existing = db.scalar(select(User).where(User.email == firebase_email))
+    if existing is not None and (
+        existing.email_otp_hash is not None or existing.email_otp_last_sent_at is not None
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This account is pending email-code verification.",
+        )
+    if existing is not None and existing.role != UserRole.STUDENT:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        )
+    if existing is not None and existing.email_verified and not existing.is_active:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This account is deactivated.",
+        )
+    if existing is not None and existing.is_active and existing.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists. Please sign in.",
+        )
+
+    verified = bool(claims.get("email_verified", False))
+    user = existing or User(email=firebase_email, role=UserRole.STUDENT)
+    user.email = firebase_email
+    user.password_hash = hash_password(payload.password)
+    user.full_name = payload.full_name.strip()
+    user.is_active = verified
+    user.email_verified = verified
+    user.email_otp_hash = None
+    user.email_otp_expires_at = None
+    user.email_otp_attempts = 0
+    user.email_otp_last_sent_at = None
+    db.add(user)
+    db.flush()
+
+    profile = db.scalar(select(StudentProfile).where(StudentProfile.user_id == user.id))
+    if profile is None:
+        profile = StudentProfile(user_id=user.id)
+        db.add(profile)
+    profile.education_level = payload.education_level.strip()
+    profile.curriculum = payload.curriculum.strip()
+    profile.course = payload.course.strip()
+
+    try:
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this email already exists.",
+        ) from exc
+
+    message = (
+        "Email already verified. Please sign in."
+        if verified
+        else "Student profile created. Complete Firebase email verification to sign in."
+    )
+    return StudentRegistrationResponse(pending_verification=not verified, message=message)
 
 
 def register_parent(db: Session, payload: ParentRegisterRequest) -> AuthTokenResponse:
@@ -131,19 +217,23 @@ def authenticate_user(db: Session, payload: LoginRequest, expected_role: UserRol
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"This login endpoint is for {expected_role.value}s only",
         )
+    if user.role == UserRole.STUDENT and not user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "Email verification pending. Enter the six-digit code sent to your email before logging in."
+                if user.email_otp_last_sent_at is not None
+                else "Email verification pending. Please verify your email before logging in."
+            ),
+        )
     if not user.is_active:
         if (
             user.role == UserRole.STUDENT
             and not user.email_verified
-            and (
-                user.email_otp_hash is not None
-                or user.email_otp_expires_at is not None
-                or user.email_otp_last_sent_at is not None
-            )
         ):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="Email verification pending. Please verify the 6-digit OTP sent to your email before logging in.",
+                detail="Email verification pending. Please verify your email before logging in.",
             )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -204,13 +294,32 @@ def _remaining_cooldown_seconds(last_sent_at: datetime | None, now: datetime) ->
     return 0
 
 
+def _enforce_student_otp_resend_limit(db: Session, user: User, now: datetime) -> None:
+    window_start = now - timedelta(seconds=STUDENT_OTP_RESEND_WINDOW_SECONDS)
+    resend_count = db.scalar(
+        select(func.count(EmailDeliveryLog.id)).where(
+            EmailDeliveryLog.student_id == user.id,
+            EmailDeliveryLog.report_type == EmailReportType.STUDENT_VERIFICATION,
+            EmailDeliveryLog.source_type == "student_registration_resend",
+            EmailDeliveryLog.created_at >= window_start,
+        )
+    ) or 0
+    if resend_count >= STUDENT_OTP_MAX_RESENDS:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Maximum verification-code resends reached. Please try again later.",
+        )
+
+
 async def request_student_registration_otp_async(
     db: Session,
     payload: StudentRegisterRequest,
 ) -> StudentOtpPendingResponse:
     """Create or refresh an unverified student account and email a 6-digit OTP (5-min expiry)."""
     normalized_email = payload.email.lower()
-    existing = db.scalar(select(User).where(User.email == normalized_email))
+    existing = db.scalar(
+        select(User).where(User.email == normalized_email).with_for_update()
+    )
     now = datetime.now(timezone.utc)
 
     if existing is not None:
@@ -225,6 +334,7 @@ async def request_student_registration_otp_async(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Please wait {wait_sec} seconds before requesting a new verification code.",
             )
+        _enforce_student_otp_resend_limit(db, existing, now)
         existing.password_hash = hash_password(payload.password)
         existing.full_name = payload.full_name.strip()
         profile = db.scalar(select(StudentProfile).where(StudentProfile.user_id == existing.id))
@@ -263,9 +373,15 @@ async def request_student_registration_otp_async(
             ) from exc
         db.refresh(user)
 
-    log = await send_student_registration_otp_async(db, student=user)
+    log = await send_student_registration_otp_async(
+        db,
+        student=user,
+        is_resend=existing is not None,
+    )
     if log.status != EmailDeliveryStatus.SENT:
-        user.email_otp_last_sent_at = None
+        user.email_otp_hash = None
+        user.email_otp_expires_at = None
+        user.email_otp_attempts = 0
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -288,7 +404,11 @@ async def resend_student_registration_otp_async(
 ) -> StudentOtpPendingResponse:
     """Resend a fresh 6-digit OTP to a pending student account with cooldown enforcement."""
     normalized_email = email.strip().lower()
-    user = db.scalar(select(User).where(User.email == normalized_email, User.role == UserRole.STUDENT))
+    user = db.scalar(
+        select(User)
+        .where(User.email == normalized_email, User.role == UserRole.STUDENT)
+        .with_for_update()
+    )
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -307,10 +427,13 @@ async def resend_student_registration_otp_async(
             status_code=status.HTTP_429_TOO_MANY_REQUESTS,
             detail=f"Please wait {wait_sec} seconds before requesting another verification code.",
         )
+    _enforce_student_otp_resend_limit(db, user, now)
 
-    log = await send_student_registration_otp_async(db, student=user)
+    log = await send_student_registration_otp_async(db, student=user, is_resend=True)
     if log.status != EmailDeliveryStatus.SENT:
-        user.email_otp_last_sent_at = None
+        user.email_otp_hash = None
+        user.email_otp_expires_at = None
+        user.email_otp_attempts = 0
         db.commit()
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -332,10 +455,15 @@ def verify_student_registration_otp(
     *,
     email: str,
     code: str,
+    password: str,
 ) -> AuthTokenResponse:
     """Verify student registration OTP (5-min expiry, max attempts, single-use) and activate account."""
     normalized_email = email.strip().lower()
-    user = db.scalar(select(User).where(User.email == normalized_email, User.role == UserRole.STUDENT))
+    user = db.scalar(
+        select(User)
+        .where(User.email == normalized_email, User.role == UserRole.STUDENT)
+        .with_for_update()
+    )
     if user is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -366,7 +494,7 @@ def verify_student_registration_otp(
         if user.email_otp_expires_at.tzinfo is not None
         else user.email_otp_expires_at.replace(tzinfo=timezone.utc)
     )
-    if now > expires:
+    if now >= expires:
         user.email_otp_hash = None
         user.email_otp_expires_at = None
         db.commit()
@@ -380,7 +508,9 @@ def verify_student_registration_otp(
         email=normalized_email,
         code=code,
     )
-    if not hmac.compare_digest(expected_hash, user.email_otp_hash):
+    if not hmac.compare_digest(expected_hash, user.email_otp_hash) or not verify_password(
+        password, user.password_hash
+    ):
         user.email_otp_attempts += 1
         remaining = STUDENT_OTP_MAX_ATTEMPTS - user.email_otp_attempts
         if remaining <= 0:
@@ -397,11 +527,17 @@ def verify_student_registration_otp(
             detail=f"Invalid verification code. {remaining} attempt(s) remaining.",
         )
 
+    create_or_activate_firebase_student(
+        student_id=user.id,
+        email=normalized_email,
+        password=password,
+    )
     user.is_active = True
     user.email_verified = True
     user.email_otp_hash = None
     user.email_otp_expires_at = None
     user.email_otp_attempts = 0
+    user.email_otp_last_sent_at = None
     db.commit()
     db.refresh(user)
 

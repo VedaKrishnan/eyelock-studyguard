@@ -6,6 +6,7 @@ from uuid import UUID
 import firebase_admin
 from firebase_admin import auth as fb_auth
 from firebase_admin import credentials, firestore, messaging
+from firebase_admin import exceptions as firebase_exceptions
 from fastapi import HTTPException, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -83,6 +84,63 @@ def verify_firebase_id_token(id_token: str) -> dict[str, Any]:
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid, expired, or revoked Firebase ID token.",
         ) from exc
+
+
+def create_or_activate_firebase_student(*, student_id: UUID, email: str, password: str) -> str:
+    """Create or verify a Firebase identity after the backend has validated its email OTP."""
+    if not _ensure_firebase_app():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firebase Admin credentials are not configured on backend.",
+        )
+
+    try:
+        firebase_user = fb_auth.get_user_by_email(email)
+    except fb_auth.UserNotFoundError:
+        try:
+            firebase_user = fb_auth.create_user(
+                uid=str(student_id),
+                email=email,
+                password=password,
+                email_verified=True,
+            )
+            return firebase_user.uid
+        except fb_auth.EmailAlreadyExistsError:
+            try:
+                firebase_user = fb_auth.get_user_by_email(email)
+            except firebase_exceptions.FirebaseError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail="Firebase account could not be activated.",
+                ) from exc
+        except firebase_exceptions.FirebaseError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Firebase account could not be created.",
+            ) from exc
+    except firebase_exceptions.FirebaseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firebase account could not be checked.",
+        ) from exc
+
+    if firebase_user.disabled:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="This Firebase account is disabled.",
+        )
+    try:
+        activated_user = fb_auth.update_user(
+            firebase_user.uid,
+            password=password,
+            email_verified=True,
+        )
+    except firebase_exceptions.FirebaseError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Firebase account could not be activated.",
+        ) from exc
+    return activated_user.uid
 
 
 def get_or_create_notification_preferences(db: Session, user_id: UUID) -> NotificationPreference:
