@@ -23,6 +23,10 @@ class StudentRegisterRequest(BaseModel):
         return cleaned
 
 
+class FirebaseStudentRegisterRequest(StudentRegisterRequest):
+    id_token: str = Field(min_length=20, max_length=8192)
+
+
 class ParentRegisterRequest(BaseModel):
     email: EmailStr
     password: str = Field(min_length=8, max_length=128)
@@ -128,9 +132,15 @@ class StudentOtpPendingResponse(BaseModel):
     message: str
 
 
+class StudentRegistrationResponse(BaseModel):
+    pending_verification: bool
+    message: str
+
+
 class StudentOtpVerifyRequest(BaseModel):
     email: EmailStr
     code: str = Field(min_length=6, max_length=12)
+    password: str = Field(min_length=8, max_length=128)
 
     @field_validator("code")
     @classmethod
