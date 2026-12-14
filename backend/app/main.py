@@ -50,6 +50,7 @@ def create_app() -> FastAPI:
             "ollama_model": settings.OLLAMA_MODEL,
             "smtp_configured": smtp_status["configured"],
             "email_delivery_configured": settings.email_delivery_configured,
+            "resend_configured": settings.resend_configured,
             "resend_fallback_configured": settings.resend_fallback_configured,
         }
 

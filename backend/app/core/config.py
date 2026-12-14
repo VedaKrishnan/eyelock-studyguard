@@ -122,6 +122,10 @@ class Settings(BaseSettings):
         return len(self.smtp_missing_fields) == 0
 
     @property
+    def resend_configured(self) -> bool:
+        return bool(self.RESEND_API_KEY.strip() and self.RESEND_FROM_EMAIL.strip())
+
+    @property
     def resend_fallback_recipients(self) -> set[str]:
         return {
             recipient.strip().lower()
@@ -140,7 +144,7 @@ class Settings(BaseSettings):
 
     @property
     def email_delivery_configured(self) -> bool:
-        return self.smtp_configured or self.resend_fallback_configured
+        return self.resend_configured or self.smtp_configured
 
 
 @lru_cache

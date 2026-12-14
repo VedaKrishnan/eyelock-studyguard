@@ -87,6 +87,7 @@ class ParentEmailNotificationOut(BaseModel):
 class SmtpConfigurationStatusOut(BaseModel):
     configured: bool
     email_delivery_configured: bool = False
+    resend_configured: bool = False
     resend_fallback_configured: bool = False
     missing_fields: list[str] = Field(default_factory=list)
     port: int

@@ -134,6 +134,7 @@ def get_smtp_configuration_status() -> dict[str, Any]:
     return {
         "configured": configured,
         "email_delivery_configured": settings.email_delivery_configured,
+        "resend_configured": settings.resend_configured,
         "resend_fallback_configured": settings.resend_fallback_configured,
         "missing_fields": missing,
         "port": settings.SMTP_PORT,
@@ -421,12 +422,24 @@ def _attempt_smtp_send(
     *,
     log_errors: bool = True,
 ) -> tuple[bool, str | None]:
-    """Deliver over SMTP first; use Resend only when explicitly configured and permitted."""
+    """Prefer Resend when configured, using SMTP only as a secondary delivery route."""
     settings = get_settings()
     try:
         to_email = validate_recipient_email(log.recipient_email)
     except ValueError as exc:
         return False, str(exc)
+
+    resend_error: str | None = None
+    if settings.resend_configured:
+        resend_sent, resend_error = _attempt_resend_send(
+            log,
+            to_email,
+            pdf_bytes,
+            log_errors=log_errors,
+        )
+        if resend_sent:
+            return True, None
+        resend_error = resend_error or "Resend delivery failed."
 
     if settings.smtp_configured:
         sent, smtp_error = _attempt_smtp_provider_send(
@@ -438,32 +451,15 @@ def _attempt_smtp_send(
         if sent:
             return True, None
         smtp_error = smtp_error or "SMTP delivery failed."
-    else:
-        missing = ", ".join(settings.smtp_missing_fields) or "SMTP_FROM_EMAIL"
-        smtp_error = f"SMTP configuration is incomplete (missing: {missing})."
-
-    if not settings.RESEND_FALLBACK_ENABLED:
+        if resend_error:
+            return False, f"{resend_error} SMTP fallback failed: {smtp_error}"
         return False, smtp_error
-    if not settings.resend_fallback_configured:
-        return False, (
-            f"{smtp_error} Resend fallback is enabled but is missing its API key, sender, "
-            "or recipient allowlist."
-        )
-    if (
-        "*" not in settings.resend_fallback_recipients
-        and to_email not in settings.resend_fallback_recipients
-    ):
-        return False, f"{smtp_error} Resend fallback is not permitted for this recipient."
 
-    resend_sent, resend_error = _attempt_resend_send(
-        log,
-        to_email,
-        pdf_bytes,
-        log_errors=log_errors,
-    )
-    if resend_sent:
-        return True, None
-    return False, f"{smtp_error} {resend_error or 'Resend fallback delivery failed.'}"
+    if resend_error:
+        return False, resend_error
+
+    missing = ", ".join(settings.smtp_missing_fields) or "SMTP_FROM_EMAIL"
+    return False, f"Email delivery configuration is incomplete (missing: {missing})."
 
 
 def _attempt_resend_send(
@@ -477,7 +473,7 @@ def _attempt_resend_send(
     try:
         from_email = _validate_sender_email(settings.RESEND_FROM_EMAIL)
     except ValueError:
-        return False, "Resend fallback sender configuration is invalid."
+        return False, "Resend sender configuration is invalid."
 
     attachments: list[dict[str, str]] = []
     html_for_resend = log.body_html
@@ -525,21 +521,10 @@ def _attempt_resend_send(
         if response.is_success:
             return True, None
 
-        error_detail = ""
-        try:
-            response_data = response.json()
-            if isinstance(response_data, dict):
-                error_detail = str(
-                    response_data.get("message") or response_data.get("error") or ""
-                ).strip()
-        except ValueError:
-            pass
         error = f"Resend API returned HTTP {response.status_code}"
-        if error_detail:
-            error = f"{error}: {_scrub_secrets(error_detail, settings)}"
         if log_errors:
             logger.warning(
-                "Resend fallback failed for %s: %s",
+                "Resend delivery failed for %s: %s",
                 mask_email_address(to_email),
                 error,
             )
@@ -548,11 +533,11 @@ def _attempt_resend_send(
         err_msg = _scrub_secrets(str(exc), settings) or exc.__class__.__name__
         if log_errors:
             logger.warning(
-                "Resend fallback failed for %s: %s",
+                "Resend HTTPS request failed for %s: %s",
                 mask_email_address(to_email),
                 err_msg,
             )
-        return False, f"Resend fallback delivery error: {err_msg}"
+        return False, f"Resend HTTPS delivery error: {err_msg}"
 
 
 def _attempt_smtp_provider_send(
