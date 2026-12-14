@@ -2,18 +2,21 @@ from datetime import datetime, timezone
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
+from sqlalchemy import case, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
 from app.core.security import require_student
 from app.models.academic import Subject, Topic
+from app.models.learning import LearningMaterial, SessionContentSegment
 from app.models.notification import EmailDeliveryLog
 from app.models.quiz import Quiz, QuizQuestion
 from app.models.session import StudySession
 from app.models.user import StudentProfile, User
 from app.schemas.quiz import (
     QuizOut,
+    QuizGenerateRequest,
     QuizQuestionGradedOut,
     QuizQuestionPublicOut,
     QuizResultOut,
@@ -27,9 +30,72 @@ from app.services.email_service import (
     send_quiz_report_to_parents_async,
 )
 from app.services.ollama_service import OllamaUnavailableError, generate_topic_quiz
-from app.services.quiz_bank_service import generate_fallback_topic_quiz
+from app.services.quiz_bank_service import (
+    generate_fallback_topic_quiz,
+    validate_generated_quiz,
+)
 
 router = APIRouter(tags=["quizzes"])
+
+
+def _session_study_context(
+    db: Session,
+    session: StudySession,
+    student_id: UUID,
+) -> str:
+    segments = list(
+        db.scalars(
+            select(SessionContentSegment)
+            .where(
+                SessionContentSegment.session_id == session.id,
+                SessionContentSegment.student_id == student_id,
+            )
+            .order_by(SessionContentSegment.segment_index.asc())
+            .limit(20)
+        ).all()
+    )
+
+    material_filters = [
+        LearningMaterial.session_id == session.id,
+        LearningMaterial.subject_id == session.subject_id,
+    ]
+    if session.topic_id is not None:
+        material_filters.append(LearningMaterial.topic_id == session.topic_id)
+    material_scope = or_(*material_filters)
+    materials = list(
+        db.scalars(
+            select(LearningMaterial)
+            .where(
+                LearningMaterial.student_id == student_id,
+                material_scope,
+            )
+            .order_by(
+                case((LearningMaterial.session_id == session.id, 0), else_=1),
+                LearningMaterial.created_at.desc(),
+            )
+            .limit(10)
+        ).all()
+    )
+
+    sections = [
+        (f"[Session content: {segment.title}]", segment.content_text)
+        for segment in segments
+    ]
+    sections.extend(
+        (f"[Study material: {material.title}]", material.content_text)
+        for material in materials
+    )
+
+    context_lines: list[str] = []
+    remaining_chars = 12000
+    for label, content in sections:
+        clean_content = content.strip()
+        if not clean_content or remaining_chars <= 0:
+            continue
+        section = f"{label}\n{clean_content[:remaining_chars]}"
+        context_lines.append(section)
+        remaining_chars -= len(section)
+    return "\n\n".join(context_lines)
 
 
 def _to_quiz_out(quiz: Quiz) -> QuizOut:
@@ -59,6 +125,7 @@ def _to_quiz_out(quiz: Quiz) -> QuizOut:
                 question_text=q.question_text,
                 topic_label=q.topic_label,
                 options=q.options_json,
+                difficulty=q.difficulty,
             )
             for q in quiz.questions
         ],
@@ -96,6 +163,7 @@ def _to_quiz_result_out(
                 question_text=q.question_text,
                 topic_label=q.topic_label,
                 options=q.options_json,
+                difficulty=q.difficulty,
                 correct_index=q.correct_index,
                 student_answer_index=q.student_answer_index,
                 is_correct=q.is_correct,
@@ -158,7 +226,9 @@ def get_session_quiz(
     db: Session = Depends(get_db),
 ):
     quiz = db.scalar(
-        select(Quiz).where(Quiz.session_id == session_id, Quiz.student_id == student.id)
+        select(Quiz)
+        .where(Quiz.session_id == session_id, Quiz.student_id == student.id)
+        .order_by(Quiz.created_at.desc())
     )
     if quiz is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="No quiz generated for this session yet")
@@ -168,6 +238,7 @@ def get_session_quiz(
 @router.post("/sessions/{session_id}/quiz/generate", response_model=QuizOut)
 async def generate_quiz_for_session(
     session_id: UUID,
+    payload: QuizGenerateRequest = QuizGenerateRequest(),
     student: User = Depends(require_student),
     db: Session = Depends(get_db),
 ):
@@ -179,7 +250,15 @@ async def generate_quiz_for_session(
     if session is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Study session not found")
 
-    existing = db.scalar(select(Quiz).where(Quiz.session_id == session.id))
+    existing = db.scalar(
+        select(Quiz)
+        .where(
+            Quiz.session_id == session.id,
+            Quiz.student_id == student.id,
+            Quiz.total_questions == payload.question_count,
+        )
+        .order_by(Quiz.created_at.desc())
+    )
     if existing is not None:
         return _to_quiz_out(existing)
 
@@ -187,6 +266,7 @@ async def generate_quiz_for_session(
     topic = db.get(Topic, session.topic_id) if session.topic_id else None
     profile = db.scalar(select(StudentProfile).where(StudentProfile.user_id == student.id))
     subject_name = subject.name if subject else "General Study"
+    study_context = _session_study_context(db, session, student.id)
 
     try:
         generated_items, model_name = await generate_topic_quiz(
@@ -195,15 +275,29 @@ async def generate_quiz_for_session(
             topic_title=topic.title if topic else None,
             education_level=profile.education_level if profile else "",
             curriculum=profile.curriculum if profile else "",
-            num_questions=5,
+            num_questions=payload.question_count,
+            study_context=study_context,
         )
-    except OllamaUnavailableError:
+        generated_items = validate_generated_quiz(
+            generated_items, payload.question_count
+        )
+    except (OllamaUnavailableError, ValueError):
         generated_items, model_name = generate_fallback_topic_quiz(
             subject_name=subject_name,
             chapter_name=session.chapter_name,
             topic_title=topic.title if topic else None,
-            num_questions=5,
+            num_questions=payload.question_count,
+            study_context=study_context,
         )
+        try:
+            generated_items = validate_generated_quiz(
+                generated_items, payload.question_count
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="A complete valid quiz could not be generated. Please retry.",
+            ) from exc
 
     quiz = Quiz(
         session_id=session.id,
@@ -213,8 +307,8 @@ async def generate_quiz_for_session(
         chapter_name=session.chapter_name,
         title=f"{subject_name} — {session.chapter_name} Quiz",
         generator_model=model_name,
-        total_questions=len(generated_items),
-        max_score=float(len(generated_items)),
+        total_questions=payload.question_count,
+        max_score=float(payload.question_count),
     )
     db.add(quiz)
     db.flush()
@@ -227,12 +321,28 @@ async def generate_quiz_for_session(
                 question_text=item["question_text"],
                 topic_label=item["topic_label"],
                 options_json=item["options"],
+                difficulty=item["difficulty"],
                 correct_index=item["correct_index"],
                 explanation=item["explanation"],
             )
         )
 
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        existing = db.scalar(
+            select(Quiz)
+            .where(
+                Quiz.session_id == session.id,
+                Quiz.student_id == student.id,
+                Quiz.total_questions == payload.question_count,
+            )
+            .order_by(Quiz.created_at.desc())
+        )
+        if existing is None:
+            raise
+        return _to_quiz_out(existing)
     db.refresh(quiz)
     return _to_quiz_out(quiz)
 

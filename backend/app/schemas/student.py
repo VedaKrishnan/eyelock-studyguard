@@ -53,7 +53,7 @@ class StudentProfileOut(BaseModel):
 
 
 class ParentEmailVerifyConfirmRequest(BaseModel):
-    code: str = Field(min_length=4, max_length=16)
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
 
 
 class ParentEmailVerificationOut(BaseModel):
@@ -66,6 +66,8 @@ class ParentEmailVerificationOut(BaseModel):
     message: str
     failure_reason: str | None = None
     sent_at: datetime | None = None
+    expires_in_seconds: int = 300
+    cooldown_seconds: int = 60
 
 
 class ParentEmailNotificationOut(BaseModel):

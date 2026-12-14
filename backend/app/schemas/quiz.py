@@ -1,4 +1,5 @@
 from datetime import datetime
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -12,6 +13,7 @@ class QuizQuestionPublicOut(BaseModel):
     question_text: str
     topic_label: str
     options: list[str]
+    difficulty: Literal["easy", "medium", "difficult"]
 
 
 class QuizQuestionGradedOut(BaseModel):
@@ -20,6 +22,7 @@ class QuizQuestionGradedOut(BaseModel):
     question_text: str
     topic_label: str
     options: list[str]
+    difficulty: Literal["easy", "medium", "difficult"]
     correct_index: int
     student_answer_index: int | None = None
     is_correct: bool | None = None
@@ -46,6 +49,10 @@ class QuizOut(BaseModel):
     submitted_at: datetime | None = None
     created_at: datetime
     questions: list[QuizQuestionPublicOut]
+
+
+class QuizGenerateRequest(BaseModel):
+    question_count: Literal[10, 15, 20] = 10
 
 
 class QuizSummaryOut(BaseModel):

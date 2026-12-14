@@ -11,11 +11,12 @@ from app.models.notification import EmailDeliveryLog, EmailReportType
 from app.models.quiz import Quiz
 from app.models.session import DistractionEvent, StudySession
 from app.models.user import ParentStudentLink, StudentProfile, User
-from app.schemas.auth import LinkedAccountOut, LinkStudentByCodeRequest
+from app.schemas.auth import LinkedAccountOut, LinkStudentByCodeRequest, StudentOtpPendingResponse
 from app.schemas.parent import (
     EmailDeliveryDetailOut,
     EmailDeliveryLogOut,
     ParentalControlSettingsOut,
+    ParentEmailOtpVerifyRequest,
     ParentalControlSettingsUpdate,
     ParentEmailPreferencesOut,
     ParentEmailPreferencesUpdate,
@@ -25,7 +26,11 @@ from app.schemas.parent import (
 )
 from app.schemas.session import SessionOut
 from app.services.analytics_service import get_student_performance
-from app.services.auth_service import link_parent_to_student
+from app.services.auth_service import (
+    link_parent_to_student,
+    request_parent_account_email_otp_async,
+    verify_parent_account_email_otp,
+)
 from app.services.email_service import (
     build_pdf_for_email_log,
     send_periodic_summary_to_parents,
@@ -415,17 +420,26 @@ def update_parent_email_preferences(
     return _build_email_prefs_out(db, parent)
 
 
-@router.post("/verify-email", response_model=ParentEmailPreferencesOut)
-def verify_parent_email(
+@router.post("/verify-email", response_model=StudentOtpPendingResponse)
+async def request_parent_email_verification_otp(
     parent: User = Depends(require_parent),
     db: Session = Depends(get_db),
 ):
+    """Send a short-lived OTP to the authenticated parent's registered email."""
     if not _EMAIL_FORMAT_RE.match(parent.email):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Registered parent email format is invalid.",
         )
-    parent.email_verified = True
-    db.commit()
-    db.refresh(parent)
+    return await request_parent_account_email_otp_async(db, parent=parent)
+
+
+@router.post("/verify-email/confirm", response_model=ParentEmailPreferencesOut)
+def confirm_parent_email_verification_otp(
+    payload: ParentEmailOtpVerifyRequest,
+    parent: User = Depends(require_parent),
+    db: Session = Depends(get_db),
+):
+    """Verify the authenticated parent's registered email using its one-time code."""
+    verify_parent_account_email_otp(db, parent=parent, code=payload.code)
     return _build_email_prefs_out(db, parent)

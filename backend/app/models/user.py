@@ -86,6 +86,9 @@ class StudentProfile(Base):
     parent_email_otp_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    parent_email_otp_attempts: Mapped[int] = mapped_column(
+        Integer, default=0, server_default="0", nullable=False
+    )
     parent_email_token_hash: Mapped[str | None] = mapped_column(String(128), nullable=True)
     parent_email_last_sent_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True

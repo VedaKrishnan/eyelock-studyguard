@@ -20,6 +20,20 @@ export interface StudentOtpPendingResponse {
   message: string;
 }
 
+export interface FirebaseVerifyResponse {
+  verified: boolean;
+  firebase_uid: string;
+  email: string | null;
+  linked_user: User | null;
+  access_token: string | null;
+  token_type: string;
+}
+
+export interface StudentRegistrationResponse {
+  pending_verification: boolean;
+  message: string;
+}
+
 export interface PasskeyCredentialOut {
   id: string;
   device_name: string;
@@ -692,6 +706,7 @@ export interface QuizQuestionPublic {
   question_text: string;
   topic_label: string;
   options: string[];
+  difficulty: "easy" | "medium" | "difficult";
 }
 
 export interface QuizQuestionGraded extends QuizQuestionPublic {

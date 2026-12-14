@@ -1,18 +1,23 @@
 from datetime import date
+import re
 from unittest.mock import patch
 from uuid import UUID
 
+from sqlalchemy import select
+
 from app.core.config import get_settings
-from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus
+from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
+from app.services import email_service
 from app.services.email_service import dispatch_due_periodic_summaries
 from app.services.ollama_service import OllamaUnavailableError
+from conftest import register_verified_student
 
 
 def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(client, db_session, monkeypatch):
     # Register student + linked parent + unrelated stranger parent
-    s_res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s_res = register_verified_student(
+        client,
+        {
             "email": "analytics_student@example.com",
             "password": "Password123!",
             "full_name": "Rohan Learner",
@@ -21,9 +26,8 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
             "course": "STEM",
         },
     )
-    assert s_res.status_code == 201
-    s_token = s_res.json()["access_token"]
-    s_id = s_res.json()["user"]["id"]
+    s_token = s_res["access_token"]
+    s_id = s_res["user"]["id"]
     s_headers = {"Authorization": f"Bearer {s_token}"}
 
     link_code = client.get("/api/v1/student/profile", headers=s_headers).json()["link_code"]
@@ -49,8 +53,33 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     )
     stranger_headers = {"Authorization": f"Bearer {stranger_res.json()['access_token']}"}
 
-    # Verify parent email address
-    verify_res = client.post("/api/v1/parent/verify-email", headers=p_headers)
+    assert dispatch_due_periodic_summaries(db_session, reference_date=date.today()) == 0
+
+    # Verify parent email address through the delivered one-time code.
+    monkeypatch.setenv("SMTP_HOST", "smtp.mock.local")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@eyelock.test")
+    get_settings.cache_clear()
+    delivered_parent_email = []
+    real_smtp_send = email_service._attempt_smtp_send
+
+    def fake_send(log, pdf_bytes=None, *, log_errors=True):
+        delivered_parent_email.append(log.body_text)
+        return True, None
+
+    monkeypatch.setattr(email_service, "_attempt_smtp_send", fake_send)
+    otp_res = client.post("/api/v1/parent/verify-email", headers=p_headers)
+    assert otp_res.status_code == 200
+    assert otp_res.json()["pending_verification"] is True
+    otp_match = re.search(
+        r"Verification Code \(OTP\):\s*(\d{6})",
+        delivered_parent_email[0],
+    )
+    assert otp_match is not None
+    verify_res = client.post(
+        "/api/v1/parent/verify-email/confirm",
+        headers=p_headers,
+        json={"code": otp_match.group(1)},
+    )
     assert verify_res.status_code == 200
     assert verify_res.json()["email_verified"] is True
 
@@ -101,7 +130,13 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     assert quiz_res.status_code == 200
     quiz = quiz_res.json()
     assert quiz["generator_model"] == "fallback_question_bank"
-    assert len(quiz["questions"]) == 5
+    assert len(quiz["questions"]) == 10
+    assert all(len(question["options"]) == 4 for question in quiz["questions"])
+    assert {question["difficulty"] for question in quiz["questions"]} == {
+        "easy",
+        "medium",
+        "difficult",
+    }
 
     # Submit quiz with explicit completion_seconds
     answers_payload = [
@@ -116,7 +151,7 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     assert sub_res.status_code == 200
     graded = sub_res.json()
     assert graded["completion_seconds"] == 42
-    assert graded["correct_count"] + graded["incorrect_count"] == 5
+    assert graded["correct_count"] + graded["incorrect_count"] == 10
     assert all(q["explanation"] for q in graded["questions"])
 
     # Quiz history & get-by-session work cleanly
@@ -138,7 +173,11 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     # Parent Email Logs include embedded chart HTML & downloadable PDF report
     logs_res = client.get("/api/v1/parent/email-logs", headers=p_headers)
     assert logs_res.status_code == 200
-    logs = logs_res.json()
+    logs = [
+        log
+        for log in logs_res.json()
+        if log["report_type"] != "parent_verification"
+    ]
     assert len(logs) == 2
     assert logs[0]["has_pdf_attachment"] is True
 
@@ -161,6 +200,23 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     second_count = dispatch_due_periodic_summaries(db_session, reference_date=date.today())
     assert first_count >= 1
     assert second_count == 0
+    summary_logs = list(
+        db_session.scalars(
+            select(EmailDeliveryLog).where(
+                EmailDeliveryLog.parent_id == UUID(p_res.json()["user"]["id"]),
+                EmailDeliveryLog.report_type.in_(
+                    (EmailReportType.DAILY_SUMMARY, EmailReportType.WEEKLY_SUMMARY)
+                ),
+            )
+        ).all()
+    )
+    assert summary_logs
+    for summary_log in summary_logs:
+        assert summary_log.has_pdf_attachment is True
+        assert "Rohan Learner" in summary_log.body_text
+        assert "Total Study Time:" in summary_log.body_text
+        assert "Average Attention & Distractions:" in summary_log.body_text
+        assert "data:image/png;base64," in summary_log.body_html
 
     # Parent frequency / unsubscribe preference stops further scheduled emails
     unsub = client.put(
@@ -175,6 +231,7 @@ def test_quiz_fallback_bank_evaluation_enriched_analytics_and_pdf_email_report(c
     monkeypatch.setenv("SMTP_HOST", "smtp.mock.local")
     monkeypatch.setenv("SMTP_FROM_EMAIL", "noreply@eyelock.test")
     get_settings.cache_clear()
+    monkeypatch.setattr(email_service, "_attempt_smtp_send", real_smtp_send)
 
     from app.services.email_service import dispatch_email_log
 

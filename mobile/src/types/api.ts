@@ -30,6 +30,20 @@ export interface AuthTokenResponse {
   user: User;
 }
 
+export interface FirebaseVerifyResponse {
+  verified: boolean;
+  firebase_uid: string;
+  email: string | null;
+  linked_user: User | null;
+  access_token: string | null;
+  token_type: string;
+}
+
+export interface StudentRegistrationResponse {
+  pending_verification: boolean;
+  message: string;
+}
+
 export interface StudentOtpPendingResponse {
   pending_verification: boolean;
   masked_email: string;

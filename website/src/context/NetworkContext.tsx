@@ -76,7 +76,6 @@ export function NetworkProvider({ children }: { children: React.ReactNode }) {
       setBrowserOnline(false);
       setBackendReachable(false);
     };
-
     window.addEventListener("online", onOnline);
     window.addEventListener("offline", onOffline);
     const unsubReach = subscribeBackendReachability((ok) => setBackendReachable(ok));
@@ -89,6 +88,17 @@ export function NetworkProvider({ children }: { children: React.ReactNode }) {
       unsubQueue();
     };
   }, [refreshQueue, retrySync]);
+
+  useEffect(() => {
+    if (backendReachable || !browserOnline) return;
+
+    const probe = () => {
+      if (document.visibilityState === "visible") void pingBackendHealth();
+    };
+    probe();
+    const timer = window.setInterval(probe, 30000);
+    return () => window.clearInterval(timer);
+  }, [backendReachable, browserOnline]);
 
   const isConnected = browserOnline && backendReachable;
 

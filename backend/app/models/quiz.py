@@ -1,7 +1,18 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, DateTime, Float, ForeignKey, Integer, String, Text, Uuid
+from sqlalchemy import (
+    JSON,
+    Boolean,
+    DateTime,
+    Float,
+    ForeignKey,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    Uuid,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.core.database import Base
@@ -10,10 +21,17 @@ from app.models.user import utc_now
 
 class Quiz(Base):
     __tablename__ = "quizzes"
+    __table_args__ = (
+        UniqueConstraint(
+            "session_id",
+            "total_questions",
+            name="uq_quizzes_session_question_count",
+        ),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=uuid.uuid4)
     session_id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), ForeignKey("study_sessions.id", ondelete="CASCADE"), unique=True, nullable=False
+        Uuid(as_uuid=True), ForeignKey("study_sessions.id", ondelete="CASCADE"), index=True, nullable=False
     )
     student_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), index=True, nullable=False
@@ -55,6 +73,9 @@ class QuizQuestion(Base):
     question_text: Mapped[str] = mapped_column(Text, nullable=False)
     topic_label: Mapped[str] = mapped_column(String(160), nullable=False)
     options_json: Mapped[list[str]] = mapped_column(JSON, nullable=False)
+    difficulty: Mapped[str] = mapped_column(
+        String(20), default="medium", server_default="medium", nullable=False
+    )
     correct_index: Mapped[int] = mapped_column(Integer, nullable=False)
     explanation: Mapped[str] = mapped_column(Text, default="", nullable=False)
     student_answer_index: Mapped[int | None] = mapped_column(Integer, nullable=True)

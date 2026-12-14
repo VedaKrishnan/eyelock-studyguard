@@ -10,6 +10,7 @@ import {
   EmailDeliveryDetail,
   EmailDeliveryLog,
   ParentEmailPreferences,
+  StudentOtpPendingResponse,
 } from "@/types/api";
 
 const FREQUENCY_OPTIONS = [
@@ -27,9 +28,24 @@ export default function ParentEmailsPage() {
   const [loadingPreview, setLoadingPreview] = useState(false);
   const [savingPrefs, setSavingPrefs] = useState(false);
   const [verifyingEmail, setVerifyingEmail] = useState(false);
+  const [otpPending, setOtpPending] = useState(false);
+  const [otpCode, setOtpCode] = useState("");
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpCooldownUntil, setOtpCooldownUntil] = useState<number | null>(null);
+  const [clockNow, setClockNow] = useState(Date.now());
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
+  const otpExpiresIn =
+    otpExpiresAt === null ? 0 : Math.max(0, Math.ceil((otpExpiresAt - clockNow) / 1000));
+  const resendCooldown =
+    otpCooldownUntil === null ? 0 : Math.max(0, Math.ceil((otpCooldownUntil - clockNow) / 1000));
+
+  useEffect(() => {
+    if (!otpPending) return;
+    const timer = setInterval(() => setClockNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [otpPending]);
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -108,13 +124,43 @@ export default function ParentEmailsPage() {
     setError(null);
     setSuccess(null);
     try {
-      const updated = await apiRequest<ParentEmailPreferences>("/parent/verify-email", {
+      const response = await apiRequest<StudentOtpPendingResponse>("/parent/verify-email", {
         method: "POST",
       });
-      setPrefs(updated);
-      setSuccess("Parent email address verified for automated study reports.");
+      setOtpCode("");
+      setOtpPending(true);
+      setOtpExpiresAt(Date.now() + response.expires_in_seconds * 1000);
+      setOtpCooldownUntil(Date.now() + response.cooldown_seconds * 1000);
+      setSuccess(response.message);
     } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Could not verify parent email");
+      setError(err instanceof Error ? err.message : "Could not send parent verification code");
+    } finally {
+      setVerifyingEmail(false);
+    }
+  };
+
+  const confirmEmailOtp = async () => {
+    if (!/^\d{6}$/.test(otpCode)) {
+      setError("Enter the six-digit verification code.");
+      return;
+    }
+    setVerifyingEmail(true);
+    setError(null);
+    setSuccess(null);
+    try {
+      const updated = await apiRequest<ParentEmailPreferences>(
+        "/parent/verify-email/confirm",
+        {
+          method: "POST",
+          body: { code: otpCode },
+        }
+      );
+      setPrefs(updated);
+      setOtpPending(false);
+      setOtpCode("");
+      setSuccess("Parent email verified for automated study reports.");
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not verify parent email code");
     } finally {
       setVerifyingEmail(false);
     }
@@ -153,6 +199,47 @@ export default function ParentEmailsPage() {
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300">
                   <CheckCircle2 className="h-3.5 w-3.5" /> Email Verified
                 </span>
+              ) : otpPending ? (
+                <div className="flex flex-wrap items-end gap-2">
+                  <label className="text-xs text-slate-400">
+                    Code sent to {prefs.email}
+                    <input
+                      aria-label="Parent email verification code"
+                      className="sg-input mt-1"
+                      inputMode="numeric"
+                      autoComplete="one-time-code"
+                      maxLength={6}
+                      value={otpCode}
+                      onChange={(event) =>
+                        setOtpCode(event.target.value.replace(/\D/g, "").slice(0, 6))
+                      }
+                      placeholder="6-digit code"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    disabled={verifyingEmail || otpCode.length !== 6 || otpExpiresIn <= 0}
+                    onClick={confirmEmailOtp}
+                    className="sg-btn-primary text-xs"
+                  >
+                    {verifyingEmail ? "Verifying..." : "Verify Code"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={verifyingEmail || resendCooldown > 0}
+                    onClick={handleVerifyEmail}
+                    className="sg-btn-secondary text-xs"
+                  >
+                    {resendCooldown > 0 ? `Resend (${resendCooldown}s)` : "Resend Code"}
+                  </button>
+                  <p className="w-full text-xs text-slate-400" aria-live="polite">
+                    {otpExpiresIn > 0
+                      ? `Code expires in ${Math.floor(otpExpiresIn / 60)}:${String(
+                          otpExpiresIn % 60
+                        ).padStart(2, "0")}.`
+                      : "Code expired. Request a new code."}
+                  </p>
+                </div>
               ) : (
                 <button
                   type="button"
@@ -160,7 +247,7 @@ export default function ParentEmailsPage() {
                   onClick={handleVerifyEmail}
                   className="sg-btn-secondary text-xs"
                 >
-                  {verifyingEmail ? "Verifying..." : "Verify Parent Email"}
+                  {verifyingEmail ? "Sending..." : "Send Verification Code"}
                 </button>
               )}
             </div>

@@ -7,12 +7,13 @@ from sqlalchemy import select
 from app.models.notification import NotificationLog
 from app.models.user import DeviceToken
 from app.services import fcm_service
+from conftest import register_verified_student
 
 
 def _register_student(client, email="fb_student@example.com"):
-    res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    data = register_verified_student(
+        client,
+        {
             "email": email,
             "password": "Password123!",
             "full_name": "Firebase Student",
@@ -21,8 +22,6 @@ def _register_student(client, email="fb_student@example.com"):
             "course": "Science",
         },
     )
-    assert res.status_code == 201
-    data = res.json()
     return data["access_token"], UUID(data["user"]["id"])
 
 

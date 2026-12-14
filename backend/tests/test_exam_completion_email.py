@@ -1,3 +1,4 @@
+from datetime import datetime, timedelta, timezone
 from email import policy
 from email.parser import BytesParser
 import re
@@ -13,6 +14,7 @@ from app.core.config import Settings, get_settings
 from app.models.academic import ExamAttempt, MockTestResult
 from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
 from app.models.user import StudentProfile
+from app.services import email_service
 from conftest import register_verified_student
 
 
@@ -165,6 +167,36 @@ def test_exam_completion_valid_delivery_wire_smtp_and_content_parity(client, db_
         otp_match = re.search(r"Verification Code \(OTP\):\s*(\d{6})", ver_text)
         assert otp_match is not None
         otp_code = otp_match.group(1)
+        verification_log = db_session.scalar(
+            select(EmailDeliveryLog)
+            .where(
+                EmailDeliveryLog.student_id == sid,
+                EmailDeliveryLog.report_type == EmailReportType.PARENT_VERIFICATION,
+            )
+            .order_by(EmailDeliveryLog.created_at.desc())
+        )
+        assert verification_log is not None
+        assert otp_code not in verification_log.body_html
+        assert otp_code not in verification_log.body_text
+        profile = db_session.scalar(
+            select(StudentProfile).where(StudentProfile.user_id == sid)
+        )
+        assert profile is not None
+        assert profile.parent_email_otp_hash != otp_code
+        assert profile.parent_email_otp_attempts == 0
+        assert profile.parent_email_otp_expires_at is not None
+        expires_at = profile.parent_email_otp_expires_at
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=timezone.utc)
+        assert datetime.now(timezone.utc) < expires_at <= (
+            datetime.now(timezone.utc) + timedelta(minutes=5)
+        )
+        too_soon = client.post(
+            "/api/v1/student/parent-email/send-verification",
+            headers=headers,
+        )
+        assert too_soon.status_code == 429
+        assert len(smtp_box.received) == 1
 
         # Wrong OTP rejected cleanly
         bad_otp = client.post(
@@ -286,6 +318,110 @@ def test_exam_completion_valid_delivery_wire_smtp_and_content_parity(client, db_
         assert len(smtp_box.received) == 1
 
     get_settings.cache_clear()
+
+
+def test_parent_profile_otp_attempt_expiry_cooldown_and_redacted_log(
+    client, db_session, monkeypatch
+):
+    token, student_id = _register_student(
+        client, "otp.profile.student@example.com", "OTP Profile Student"
+    )
+    headers = {"Authorization": f"Bearer {token}"}
+    client.patch(
+        "/api/v1/student/profile",
+        headers=headers,
+        json={"parent_email": "otp.profile.parent@example.com"},
+    )
+    monkeypatch.setenv("SMTP_HOST", "127.0.0.1")
+    monkeypatch.setenv("SMTP_USERNAME", "")
+    monkeypatch.setenv("SMTP_PASSWORD", "")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "reports@eyelock.test")
+    monkeypatch.setenv("SMTP_USE_TLS", "false")
+    monkeypatch.setattr(email_service.secrets, "randbelow", lambda _limit: 12345)
+    get_settings.cache_clear()
+
+    def request_code():
+        return client.post(
+            "/api/v1/student/parent-email/send-verification",
+            headers=headers,
+        )
+
+    def delivered_code(message):
+        body = message.get_body(preferencelist=("plain",)).get_content()
+        match = re.search(r"Verification Code \(OTP\):\s*(\d{6})", body)
+        assert match is not None
+        return match.group(1), body
+
+    with _RecordingSmtpServer() as smtp_box:
+        monkeypatch.setenv("SMTP_PORT", str(smtp_box.port))
+        get_settings.cache_clear()
+        first_response = request_code()
+        assert first_response.status_code == 200
+        assert first_response.json()["sent"] is True
+        first_code, first_body = delivered_code(smtp_box.received[0]["message"])
+        assert first_code == "112345"
+        assert request_code().status_code == 429
+
+        for _ in range(4):
+            wrong = client.post(
+                "/api/v1/student/parent-email/verify",
+                headers=headers,
+                json={"code": "999999"},
+            )
+            assert wrong.status_code == 400
+        locked = client.post(
+            "/api/v1/student/parent-email/verify",
+            headers=headers,
+            json={"code": "999999"},
+        )
+        assert locked.status_code == 429
+        profile = db_session.scalar(
+            select(StudentProfile).where(StudentProfile.user_id == student_id)
+        )
+        assert profile is not None
+        assert profile.parent_email_otp_attempts == 5
+        assert profile.parent_email_otp_hash is None
+
+        profile.parent_email_last_sent_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        db_session.commit()
+        assert request_code().json()["sent"] is True
+        second_code, _ = delivered_code(smtp_box.received[1]["message"])
+        profile.parent_email_otp_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+        db_session.commit()
+        expired = client.post(
+            "/api/v1/student/parent-email/verify",
+            headers=headers,
+            json={"code": second_code},
+        )
+        assert expired.status_code == 400
+
+        profile.parent_email_last_sent_at = datetime.now(timezone.utc) - timedelta(seconds=61)
+        db_session.commit()
+        assert request_code().json()["sent"] is True
+        third_code, _ = delivered_code(smtp_box.received[2]["message"])
+        verified = client.post(
+            "/api/v1/student/parent-email/verify",
+            headers=headers,
+            json={"code": third_code},
+        )
+        assert verified.status_code == 200
+        assert verified.json()["parent_email_verified"] is True
+
+    logs = list(
+        db_session.scalars(
+            select(EmailDeliveryLog).where(
+                EmailDeliveryLog.student_id == student_id,
+                EmailDeliveryLog.report_type == EmailReportType.PARENT_VERIFICATION,
+            )
+        ).all()
+    )
+    assert len(logs) == 3
+    for log in logs:
+        assert "112345" not in log.body_html
+        assert "112345" not in log.body_text
+        assert "verify-link?token=" not in log.body_html
+        assert "verify-link?token=" not in log.body_text
+    assert "112345" in first_body
 
 
 def test_missing_and_invalid_parent_email_and_abandoned_exam(client, db_session):

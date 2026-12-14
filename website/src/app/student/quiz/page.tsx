@@ -19,6 +19,58 @@ import {
   Subject,
 } from "@/types/api";
 
+function validateQuizQuestionSet(
+  questions: Array<{
+    question_text: string;
+    options: string[];
+    difficulty?: string;
+    correct_index?: number;
+  }>,
+  expectedCount: number
+) {
+  const isPlaceholder = (option: string) =>
+    /^(?:(?:option|answer)\s*)?[A-D]\.?$/i.test(option.trim());
+  if (
+    !Array.isArray(questions) ||
+    questions.length < 10 ||
+    questions.length !== expectedCount ||
+    questions.some((question) => {
+      if (
+        !question ||
+        typeof question.question_text !== "string" ||
+        !Array.isArray(question.options) ||
+        !["easy", "medium", "difficult"].includes(question.difficulty ?? "")
+      ) {
+        return true;
+      }
+      const options: unknown[] = question.options;
+      return (
+        !question.question_text.trim() ||
+        options.length !== 4 ||
+        options.some(
+          (option) =>
+            typeof option !== "string" ||
+            !option.trim() ||
+            isPlaceholder(option)
+        ) ||
+        new Set(
+          options.map((option) =>
+            typeof option === "string" ? option.trim().toLowerCase() : ""
+          )
+        ).size !== 4 ||
+        (question.correct_index !== undefined &&
+          (!Number.isInteger(question.correct_index) ||
+            question.correct_index < 0 ||
+            question.correct_index > 3))
+      );
+    })
+  ) {
+    throw new Error(
+      "The quiz response is incomplete or invalid. No partial quiz was displayed; please retry."
+    );
+  }
+}
+
 function StudentQuizWorkspace() {
   const { checkingAuth } = useRequireRole("student");
   const searchParams = useSearchParams();
@@ -27,6 +79,7 @@ function StudentQuizWorkspace() {
   const [sessions, setSessions] = useState<StudySession[]>([]);
   const [subjects, setSubjects] = useState<Record<string, string>>({});
   const [history, setHistory] = useState<QuizSummary[]>([]);
+  const [questionCount, setQuestionCount] = useState<10 | 15 | 20>(10);
   const [selectedSessionId, setSelectedSessionId] = useState<string>(initialSessionId);
   const [quiz, setQuiz] = useState<QuizOut | null>(null);
   const [answers, setAnswers] = useState<Record<string, number>>({});
@@ -84,18 +137,23 @@ function StudentQuizWorkspace() {
     setGenerating(true);
     setError(null);
     setSuccess(null);
+    setQuiz(null);
     setResult(null);
     setAnswers({});
     try {
       const generated = await apiRequest<QuizOut>(`/sessions/${sid}/quiz/generate`, {
         method: "POST",
+        body: { question_count: questionCount },
         timeoutMs: 185000,
       });
-      setQuiz(generated);
+      validateQuizQuestionSet(generated.questions, generated.total_questions);
       if (generated.submitted_at) {
         const res = await apiRequest<QuizResult>(`/quizzes/${generated.id}/result`);
+        validateQuizQuestionSet(res.questions, res.max_score);
+        setQuiz(generated);
         setResult(res);
       } else {
+        setQuiz(generated);
         quizStartedAtRef.current = Date.now();
         setElapsedSeconds(0);
       }
@@ -104,13 +162,42 @@ function StudentQuizWorkspace() {
     } finally {
       setGenerating(false);
     }
-  }, []);
+  }, [questionCount]);
 
   useEffect(() => {
     if (!checkingAuth && initialSessionId) {
-      startOrLoadQuiz(initialSessionId);
+      void startOrLoadQuiz(initialSessionId);
     }
   }, [checkingAuth, initialSessionId, startOrLoadQuiz]);
+
+  const openExistingQuiz = async (item: QuizSummary) => {
+    setSelectedSessionId(item.session_id);
+    setGenerating(true);
+    setError(null);
+    setQuiz(null);
+    setResult(null);
+    setAnswers({});
+    try {
+      const savedQuiz = await apiRequest<QuizOut>(`/quizzes/${item.id}`);
+      validateQuizQuestionSet(savedQuiz.questions, savedQuiz.total_questions);
+      if (savedQuiz.submitted_at) {
+        const savedResult = await apiRequest<QuizResult>(
+          `/quizzes/${savedQuiz.id}/result`
+        );
+        validateQuizQuestionSet(savedResult.questions, savedResult.max_score);
+        setQuiz(savedQuiz);
+        setResult(savedResult);
+      } else {
+        setQuiz(savedQuiz);
+        quizStartedAtRef.current = Date.now();
+        setElapsedSeconds(0);
+      }
+    } catch (err: unknown) {
+      setError(err instanceof Error ? err.message : "Could not open saved quiz");
+    } finally {
+      setGenerating(false);
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -131,6 +218,7 @@ function StudentQuizWorkspace() {
         method: "POST",
         body: { answers: payloadAnswers, completion_seconds: completionSec },
       });
+      validateQuizQuestionSet(graded.questions, graded.max_score);
       setResult(graded);
       setSuccess(
         graded.parent_email_notification?.message ||
@@ -218,6 +306,26 @@ function StudentQuizWorkspace() {
               )}
             </select>
           </div>
+          <div className="w-full sm:w-40">
+            <label
+              htmlFor="quiz-question-count"
+              className="mb-1.5 block text-xs font-semibold uppercase tracking-wide text-slate-400"
+            >
+              Question Count
+            </label>
+            <select
+              id="quiz-question-count"
+              className="sg-input"
+              value={questionCount}
+              onChange={(e) =>
+                setQuestionCount(Number(e.target.value) as 10 | 15 | 20)
+              }
+            >
+              <option value={10}>10 questions</option>
+              <option value={15}>15 questions</option>
+              <option value={20}>20 questions</option>
+            </select>
+          </div>
           <button
             type="button"
             disabled={!selectedSessionId || generating}
@@ -225,7 +333,7 @@ function StudentQuizWorkspace() {
             className="sg-btn-primary inline-flex items-center gap-2 disabled:opacity-60"
           >
             <Sparkles className="h-4 w-4" />
-            {generating ? "Preparing Quiz..." : "Generate / Open Session Quiz"}
+            {generating ? "Preparing Quiz..." : "Generate / Open Quiz"}
           </button>
         </div>
 
@@ -264,7 +372,7 @@ function StudentQuizWorkspace() {
       {loading ? (
         <LoadingPanel label="Loading study sessions..." />
       ) : generating ? (
-        <LoadingPanel label="Generating 4-option topic quiz (Ollama Llama or fallback question bank)..." />
+        <LoadingPanel label={`Preparing ${questionCount} validated MCQ questions...`} />
       ) : result ? (
         <div className="space-y-6">
           <div className="sg-card border-cyanbrand-500/40 bg-gradient-to-br from-navy-900 to-navy-950">
@@ -398,10 +506,41 @@ function StudentQuizWorkspace() {
             </div>
           </div>
 
-          {quiz.questions.map((q) => (
-            <div key={q.id} className="sg-card">
+          <nav
+            aria-label="Quiz question navigation"
+            className="sg-card flex flex-wrap items-center gap-2"
+          >
+            <span className="mr-1 text-xs font-semibold uppercase tracking-wide text-slate-400">
+              Jump to
+            </span>
+            {quiz.questions.map((q, idx) => (
+              <button
+                key={q.id}
+                type="button"
+                aria-label={`Go to question ${idx + 1}${
+                  answers[q.id] !== undefined ? ", answered" : ", unanswered"
+                }`}
+                onClick={() =>
+                  document
+                    .getElementById(`quiz-question-${idx}`)
+                    ?.scrollIntoView({ behavior: "smooth", block: "center" })
+                }
+                className={`h-9 w-9 rounded-lg border text-sm font-bold ${
+                  answers[q.id] !== undefined
+                    ? "border-cyanbrand-400 bg-cyanbrand-500/15 text-cyanbrand-300"
+                    : "border-slate-700 bg-navy-950 text-slate-300"
+                }`}
+              >
+                {idx + 1}
+              </button>
+            ))}
+          </nav>
+
+          {quiz.questions.map((q, idx) => (
+            <div key={q.id} id={`quiz-question-${idx}`} className="sg-card scroll-mt-24">
               <p className="text-xs font-semibold text-cyanbrand-400">
-                Question {q.question_index + 1} • {q.topic_label}
+                Question {q.question_index + 1} • {q.topic_label} •{" "}
+                {q.difficulty.charAt(0).toUpperCase() + q.difficulty.slice(1)}
               </p>
               <p className="mt-1 text-base font-semibold text-white">{q.question_text}</p>
               <div className="mt-3 space-y-2">
@@ -435,7 +574,7 @@ function StudentQuizWorkspace() {
             className="sg-btn-primary inline-flex items-center gap-2 disabled:opacity-60"
           >
             <ClipboardCheck className="h-4 w-4" />
-            {submitting ? "Evaluating Answers..." : "Submit Quiz Answers"}
+            {submitting ? "Evaluating Answers..." : "Submit Quiz"}
           </button>
         </form>
       ) : (
@@ -475,10 +614,7 @@ function StudentQuizWorkspace() {
                   <td className="py-2.5">
                     <button
                       type="button"
-                      onClick={() => {
-                        setSelectedSessionId(h.session_id);
-                        startOrLoadQuiz(h.session_id);
-                      }}
+                      onClick={() => void openExistingQuiz(h)}
                       className="text-xs font-semibold text-cyanbrand-400 hover:underline"
                     >
                       Open

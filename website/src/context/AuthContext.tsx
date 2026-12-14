@@ -4,9 +4,14 @@ import React, { createContext, useCallback, useContext, useEffect, useState } fr
 import { useRouter } from "next/navigation";
 import { useTheme } from "@/context/ThemeContext";
 import { apiRequest, getToken, setToken } from "@/lib/api";
+import {
+  signInVerifiedFirebaseStudent,
+  signOutFirebaseStudent,
+} from "@/lib/firebase";
 import { signInWithBrowserPasskey } from "@/lib/webauthn";
 import {
   AuthTokenResponse,
+  FirebaseVerifyResponse,
   StudentOtpPendingResponse,
   User,
   UserRole,
@@ -26,12 +31,13 @@ interface AuthContextValue {
   loading: boolean;
   refreshUser: () => Promise<User | null>;
   loginStudent: (email: string, password: string) => Promise<void>;
-  registerStudent: (payload: StudentRegistrationInput) => Promise<void>;
-  requestStudentRegistrationOtp: (
-    payload: StudentRegistrationInput
-  ) => Promise<StudentOtpPendingResponse>;
-  resendStudentRegistrationOtp: (email: string) => Promise<StudentOtpPendingResponse>;
-  verifyStudentRegistrationOtp: (email: string, code: string) => Promise<void>;
+  registerStudent: (payload: StudentRegistrationInput) => Promise<StudentOtpPendingResponse>;
+  verifyStudentRegistrationOtp: (
+    email: string,
+    code: string,
+    password: string
+  ) => Promise<AuthTokenResponse>;
+  resendStudentVerification: (email: string) => Promise<StudentOtpPendingResponse>;
   loginParent: (email: string, password: string) => Promise<void>;
   registerParent: (payload: {
     email: string;
@@ -95,24 +101,42 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const loginStudent = async (email: string, password: string) => {
-    const res = await apiRequest<AuthTokenResponse>("/auth/student/login", {
-      method: "POST",
-      body: { email, password },
-      auth: false,
+    let idToken: string;
+    try {
+      idToken = await signInVerifiedFirebaseStudent(email, password);
+    } catch {
+      // Keep verified accounts usable when a legacy backend password reset changed credentials.
+      const legacySession = await apiRequest<AuthTokenResponse>("/auth/student/login", {
+        method: "POST",
+        body: { email, password },
+        auth: false,
+      });
+      handleAuth(legacySession);
+      return;
+    }
+    let res: FirebaseVerifyResponse;
+    try {
+      res = await apiRequest<FirebaseVerifyResponse>("/auth/firebase/verify", {
+        method: "POST",
+        body: { id_token: idToken },
+        auth: false,
+      });
+    } catch (error) {
+      await signOutFirebaseStudent();
+      throw error;
+    }
+    if (!res.access_token || !res.linked_user || res.linked_user.role !== "student") {
+      await signOutFirebaseStudent();
+      throw new Error("No matching student profile was found. Please register your account first.");
+    }
+    handleAuth({
+      access_token: res.access_token,
+      token_type: res.token_type,
+      user: res.linked_user,
     });
-    handleAuth(res);
   };
 
   const registerStudent = async (payload: StudentRegistrationInput) => {
-    const res = await apiRequest<AuthTokenResponse>("/auth/student/register", {
-      method: "POST",
-      body: payload,
-      auth: false,
-    });
-    handleAuth(res);
-  };
-
-  const requestStudentRegistrationOtp = async (payload: StudentRegistrationInput) => {
     return apiRequest<StudentOtpPendingResponse>("/auth/student/register/request-otp", {
       method: "POST",
       body: payload,
@@ -120,21 +144,20 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
   };
 
-  const resendStudentRegistrationOtp = async (email: string) => {
+  const verifyStudentRegistrationOtp = async (email: string, code: string, password: string) => {
+    return apiRequest<AuthTokenResponse>("/auth/student/register/verify-otp", {
+      method: "POST",
+      body: { email, code, password },
+      auth: false,
+    });
+  };
+
+  const resendStudentVerification = async (email: string) => {
     return apiRequest<StudentOtpPendingResponse>("/auth/student/register/resend-otp", {
       method: "POST",
       body: { email },
       auth: false,
     });
-  };
-
-  const verifyStudentRegistrationOtp = async (email: string, code: string) => {
-    const res = await apiRequest<AuthTokenResponse>("/auth/student/register/verify-otp", {
-      method: "POST",
-      body: { email, code },
-      auth: false,
-    });
-    handleAuth(res);
   };
 
   const loginParent = async (email: string, password: string) => {
@@ -225,9 +248,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         refreshUser,
         loginStudent,
         registerStudent,
-        requestStudentRegistrationOtp,
-        resendStudentRegistrationOtp,
         verifyStudentRegistrationOtp,
+        resendStudentVerification,
         loginParent,
         registerParent,
         loginWithPasskey,

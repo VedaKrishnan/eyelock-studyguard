@@ -6,13 +6,24 @@ import {
   clearBiometricLogin,
   updateBiometricStoredToken,
 } from "@/services/biometrics";
-import { signOutFirebaseSession, syncFirebaseSessionOnLogin } from "@/services/firebase";
+import {
+  resendFirebaseStudentVerification,
+  signInVerifiedFirebaseStudent,
+  signOutFirebaseSession,
+  syncFirebaseSessionOnLogin,
+} from "@/services/firebase";
 import {
   registerMobilePushToken,
   subscribeToPushTokenRefresh,
   unregisterMobilePushToken,
 } from "@/services/notifications";
-import { AuthTokenResponse, StudentOtpPendingResponse, User, UserRole } from "@/types/api";
+import {
+  AuthTokenResponse,
+  FirebaseVerifyResponse,
+  StudentOtpPendingResponse,
+  User,
+  UserRole,
+} from "@/types/api";
 
 const CACHED_USER_KEY = "@eyelock_cached_user";
 
@@ -27,21 +38,10 @@ interface AuthContextValue {
     education_level: string;
     curriculum: string;
     course: string;
-  }) => Promise<void>;
-  requestStudentRegistrationOtp: (payload: {
-    email: string;
-    password: string;
-    full_name: string;
-    education_level: string;
-    curriculum: string;
-    course: string;
   }) => Promise<StudentOtpPendingResponse>;
-  verifyStudentRegistrationOtp: (
-    email: string,
-    code: string,
-    passwordForFirebaseSync?: string
-  ) => Promise<void>;
+  verifyStudentRegistrationOtp: (email: string, code: string, password: string) => Promise<void>;
   resendStudentRegistrationOtp: (email: string) => Promise<StudentOtpPendingResponse>;
+  resendStudentVerification: (email: string, password: string) => Promise<void>;
   loginParent: (email: string, password: string) => Promise<void>;
   registerParent: (payload: {
     email: string;
@@ -128,40 +128,46 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const loginStudent = useCallback(
     async (email: string, password: string) => {
-      const res = await apiRequest<AuthTokenResponse>("/auth/student/login", {
-        method: "POST",
-        body: { email, password },
-        auth: false,
+      let idToken: string;
+      try {
+        idToken = await signInVerifiedFirebaseStudent(email, password);
+      } catch {
+        // Keep verified accounts usable when a legacy backend password reset changed credentials.
+        const legacySession = await apiRequest<AuthTokenResponse>("/auth/student/login", {
+          method: "POST",
+          body: { email, password },
+          auth: false,
+        });
+        await handleAuthResponse(legacySession);
+        registerMobilePushToken(true).catch(() => {});
+        return;
+      }
+      let res: FirebaseVerifyResponse;
+      try {
+        res = await apiRequest<FirebaseVerifyResponse>("/auth/firebase/verify", {
+          method: "POST",
+          body: { id_token: idToken },
+          auth: false,
+        });
+      } catch (error) {
+        await signOutFirebaseSession();
+        throw error;
+      }
+      if (!res.access_token || !res.linked_user || res.linked_user.role !== "student") {
+        await signOutFirebaseSession();
+        throw new Error("No matching student profile was found. Please register your account first.");
+      }
+      await handleAuthResponse({
+        access_token: res.access_token,
+        token_type: res.token_type,
+        user: res.linked_user,
       });
-      await handleAuthResponse(res);
       registerMobilePushToken(true).catch(() => {});
-      syncFirebaseSessionOnLogin(email, password, false).catch(() => {});
     },
     [handleAuthResponse]
   );
 
   const registerStudent = useCallback(
-    async (payload: {
-      email: string;
-      password: string;
-      full_name: string;
-      education_level: string;
-      curriculum: string;
-      course: string;
-    }) => {
-      const res = await apiRequest<AuthTokenResponse>("/auth/student/register", {
-        method: "POST",
-        body: payload,
-        auth: false,
-      });
-      await handleAuthResponse(res);
-      registerMobilePushToken(true).catch(() => {});
-      syncFirebaseSessionOnLogin(payload.email, payload.password, true).catch(() => {});
-    },
-    [handleAuthResponse]
-  );
-
-  const requestStudentRegistrationOtp = useCallback(
     async (payload: {
       email: string;
       password: string;
@@ -180,28 +186,30 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   );
 
   const verifyStudentRegistrationOtp = useCallback(
-    async (email: string, code: string, passwordForFirebaseSync?: string) => {
+    async (email: string, code: string, password: string) => {
       const res = await apiRequest<AuthTokenResponse>("/auth/student/register/verify-otp", {
         method: "POST",
-        body: { email, code },
+        body: { email, code, password },
         auth: false,
       });
       await handleAuthResponse(res);
       registerMobilePushToken(true).catch(() => {});
-      if (passwordForFirebaseSync) {
-        syncFirebaseSessionOnLogin(email, passwordForFirebaseSync, true).catch(() => {});
-      }
     },
     [handleAuthResponse]
   );
 
-  const resendStudentRegistrationOtp = useCallback(async (email: string) => {
+  const resendStudentRegistrationOtp = useCallback((email: string) => {
     return apiRequest<StudentOtpPendingResponse>("/auth/student/register/resend-otp", {
       method: "POST",
       body: { email },
       auth: false,
     });
   }, []);
+
+  const resendStudentVerification = useCallback(
+    (email: string, password: string) => resendFirebaseStudentVerification(email, password),
+    []
+  );
 
   const loginParent = useCallback(
     async (email: string, password: string) => {
@@ -325,9 +333,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading,
       loginStudent,
       registerStudent,
-      requestStudentRegistrationOtp,
       verifyStudentRegistrationOtp,
       resendStudentRegistrationOtp,
+      resendStudentVerification,
       loginParent,
       registerParent,
       loginWithBiometrics,
@@ -343,9 +351,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       loading,
       loginStudent,
       registerStudent,
-      requestStudentRegistrationOtp,
       verifyStudentRegistrationOtp,
       resendStudentRegistrationOtp,
+      resendStudentVerification,
       loginParent,
       registerParent,
       loginWithBiometrics,

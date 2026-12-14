@@ -51,6 +51,10 @@ from app.schemas.student import (
 )
 from app.services.fcm_service import compute_smart_study_reminders
 from app.services.email_service import (
+    PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+    PARENT_EMAIL_OTP_TTL_SECONDS,
+    ParentEmailOtpAttemptLimitError,
+    ParentEmailOtpCooldownError,
     compute_parent_email_status_label,
     get_smtp_configuration_status,
     mask_email_address,
@@ -238,6 +242,7 @@ def update_profile(
             profile.parent_email_otp_hash = None
             profile.parent_email_token_hash = None
             profile.parent_email_otp_expires_at = None
+            profile.parent_email_otp_attempts = 0
     if payload.alert_sound_enabled is not None:
         profile.alert_sound_enabled = payload.alert_sound_enabled
     if payload.alert_volume is not None:
@@ -271,6 +276,8 @@ async def send_parent_email_verification(
             masked_recipient=mask_email_address(profile.parent_email),
             delivery_status="verified",
             message="Parent email is already verified.",
+            expires_in_seconds=PARENT_EMAIL_OTP_TTL_SECONDS,
+            cooldown_seconds=PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
         )
 
     try:
@@ -281,6 +288,8 @@ async def send_parent_email_verification(
             profile=profile,
             verify_base_url=settings.PUBLIC_BACKEND_URL or str(request.base_url),
         )
+    except ParentEmailOtpCooldownError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
 
@@ -295,6 +304,8 @@ async def send_parent_email_verification(
         message=summary.get("message", "Verification status updated."),
         failure_reason=summary.get("failure_reason"),
         sent_at=summary.get("sent_at"),
+        expires_in_seconds=PARENT_EMAIL_OTP_TTL_SECONDS,
+        cooldown_seconds=PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
     )
 
 
@@ -310,6 +321,8 @@ def confirm_parent_email_otp(
         updated = verify_parent_email_with_code(
             db, student=student, profile=profile, code=payload.code
         )
+    except ParentEmailOtpAttemptLimitError as exc:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     return _build_student_profile_out(db, student, updated)

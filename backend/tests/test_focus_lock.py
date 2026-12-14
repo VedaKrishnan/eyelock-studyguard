@@ -1,10 +1,12 @@
 from datetime import date, datetime, timezone
 
+from conftest import register_verified_student
+
 
 def _create_student_and_session(client, suffix: str):
-    st = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    st = register_verified_student(
+        client,
+        {
             "email": f"focus.student.{suffix}@eyelock.edu",
             "password": "StrongPassword123!",
             "full_name": f"Focus Student {suffix}",
@@ -13,8 +15,7 @@ def _create_student_and_session(client, suffix: str):
             "course": "Physics",
         },
     )
-    assert st.status_code == 201, st.text
-    st_token = st.json()["access_token"]
+    st_token = st["access_token"]
     st_headers = {"Authorization": f"Bearer {st_token}"}
 
     subj = client.post(

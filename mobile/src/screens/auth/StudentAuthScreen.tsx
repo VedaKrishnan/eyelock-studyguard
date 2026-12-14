@@ -1,15 +1,16 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
   KeyboardAvoidingView,
+  Modal,
   Platform,
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   TouchableOpacity,
   View,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { ApiError } from "@/api/client";
 import { BiometricSignInButton } from "@/components/BiometricSignInButton";
 import { ForgotPasswordCard } from "@/components/ForgotPasswordCard";
 import { Card, ErrorBanner, LabeledInput, PrimaryButton } from "@/components/UI";
@@ -20,9 +21,10 @@ import { spacing, ThemePalette } from "@/theme/tokens";
 export function StudentAuthScreen() {
   const {
     loginStudent,
-    requestStudentRegistrationOtp,
+    registerStudent,
     verifyStudentRegistrationOtp,
     resendStudentRegistrationOtp,
+    resendStudentVerification,
   } = useAuth();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -37,23 +39,60 @@ export function StudentAuthScreen() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Student registration email OTP state
-  const [otpStep, setOtpStep] = useState(false);
-  const [otpCode, setOtpCode] = useState("");
-  const [otpMaskedEmail, setOtpMaskedEmail] = useState("");
-  const [otpInfo, setOtpInfo] = useState<string | null>(null);
-  const [resendCooldown, setResendCooldown] = useState(0);
   const [pendingLoginVerification, setPendingLoginVerification] = useState(false);
   const [forgotPasswordMode, setForgotPasswordMode] = useState(false);
   const [infoMsg, setInfoMsg] = useState<string | null>(null);
+  const [otpStep, setOtpStep] = useState(false);
+  const [otpPending, setOtpPending] = useState(false);
+  const [otpDigits, setOtpDigits] = useState<string[]>(["", "", "", "", "", ""]);
+  const [otpExpiresAt, setOtpExpiresAt] = useState<number | null>(null);
+  const [otpCooldownUntil, setOtpCooldownUntil] = useState<number | null>(null);
+  const [clockNow, setClockNow] = useState(Date.now());
+  const otpDigitRefs = React.useRef<Array<TextInput | null>>([]);
+  const otpCode = otpDigits.join("");
 
   useEffect(() => {
-    if (resendCooldown <= 0) return;
-    const timer = setInterval(() => {
-      setResendCooldown((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
+    if (!otpPending) return;
+    const timer = setInterval(() => setClockNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [resendCooldown]);
+  }, [otpPending]);
+
+  useEffect(() => {
+    if (!otpStep) return;
+    const timer = setTimeout(() => otpDigitRefs.current[0]?.focus(), 300);
+    return () => clearTimeout(timer);
+  }, [otpStep]);
+
+  const expirySeconds =
+    otpExpiresAt === null ? 0 : Math.max(0, Math.ceil((otpExpiresAt - clockNow) / 1000));
+  const resendCooldownSeconds =
+    otpCooldownUntil === null
+      ? 0
+      : Math.max(0, Math.ceil((otpCooldownUntil - clockNow) / 1000));
+
+  const closeOtpModal = () => {
+    setOtpStep(false);
+    setError(null);
+  };
+
+  const handleOtpDigitChange = (index: number, value: string) => {
+    const digits = value.replace(/\D/g, "");
+    const next = [...otpDigits];
+    if (digits.length > 1) {
+      for (let offset = 0; offset < digits.length && index + offset < 6; offset += 1) {
+        next[index + offset] = digits[offset];
+      }
+      setOtpDigits(next);
+      const nextIndex = index + digits.length;
+      if (nextIndex < 6) otpDigitRefs.current[nextIndex]?.focus();
+      else otpDigitRefs.current[5]?.blur();
+      return;
+    }
+
+    next[index] = digits.slice(-1);
+    setOtpDigits(next);
+    if (next[index] && index < 5) otpDigitRefs.current[index + 1]?.focus();
+  };
 
   const submit = async () => {
     const cleanEmail = email.trim().toLowerCase();
@@ -75,6 +114,10 @@ export function StudentAuthScreen() {
         setError("Password must be at least 8 characters.");
         return;
       }
+      if (!educationLevel.trim() || !curriculum.trim() || !course.trim()) {
+        setError("Please enter your education level, curriculum, and course.");
+        return;
+      }
     }
 
     setError(null);
@@ -84,7 +127,7 @@ export function StudentAuthScreen() {
       if (mode === "login") {
         await loginStudent(cleanEmail, password);
       } else {
-        const res = await requestStudentRegistrationOtp({
+        const response = await registerStudent({
           email: cleanEmail,
           password,
           full_name: cleanName,
@@ -92,16 +135,17 @@ export function StudentAuthScreen() {
           curriculum: curriculum.trim(),
           course: course.trim(),
         });
-        setOtpMaskedEmail(res.masked_email);
-        setOtpInfo(res.message);
-        setOtpCode("");
-        setResendCooldown(res.cooldown_seconds || 60);
+        setOtpDigits(["", "", "", "", "", ""]);
+        setOtpExpiresAt(Date.now() + response.expires_in_seconds * 1000);
+        setOtpCooldownUntil(Date.now() + response.cooldown_seconds * 1000);
+        setOtpPending(true);
         setOtpStep(true);
+        setInfoMsg(response.message);
       }
     } catch (err: any) {
       const msg = err?.message || "Authentication failed";
       setError(msg);
-      if (err instanceof ApiError && err.status === 403 && msg.toLowerCase().includes("otp")) {
+      if (msg.toLowerCase().includes("verify your email")) {
         setPendingLoginVerification(true);
       }
     } finally {
@@ -109,46 +153,57 @@ export function StudentAuthScreen() {
     }
   };
 
-  const handleVerifyOtp = async () => {
-    const cleanedOtp = otpCode.trim();
-    if (!/^\d{6}$/.test(cleanedOtp)) {
-      setError("Please enter the 6-digit verification code sent to your email.");
+  const handleResendVerification = async () => {
+    setError(null);
+    setLoading(true);
+    try {
+      await resendStudentVerification(email.trim().toLowerCase(), password);
+      setInfoMsg("Verification email sent. Please check your inbox and verify your email.");
+    } catch (err: any) {
+      setError(err?.message || "Could not resend the verification email.");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleVerifyRegistrationOtp = async () => {
+    const cleanEmail = email.trim().toLowerCase();
+    if (!/^\d{6}$/.test(otpCode)) {
+      setError("Enter the 6-digit code from your email.");
+      return;
+    }
+    if (expirySeconds <= 0) {
+      setError("This verification code has expired. Request a new code to continue.");
       return;
     }
     setError(null);
     setLoading(true);
     try {
-      await verifyStudentRegistrationOtp(email.trim().toLowerCase(), cleanedOtp, password);
+      await verifyStudentRegistrationOtp(cleanEmail, otpCode, password);
+      setInfoMsg("Email verified. Your student account is ready.");
+      setOtpStep(false);
+      setOtpPending(false);
     } catch (err: any) {
-      setError(err?.message || "OTP verification failed");
+      setError(err?.message || "Could not verify the email code.");
     } finally {
       setLoading(false);
     }
   };
 
-  const handleResendOtp = async () => {
-    if (resendCooldown > 0) return;
+  const handleResendRegistrationOtp = async () => {
     setError(null);
     setLoading(true);
     try {
-      const res = await resendStudentRegistrationOtp(email.trim().toLowerCase());
-      setOtpMaskedEmail(res.masked_email);
-      setOtpInfo(res.message);
-      setResendCooldown(res.cooldown_seconds || 60);
+      const response = await resendStudentRegistrationOtp(email.trim().toLowerCase());
+      setInfoMsg(response.message);
+      setOtpDigits(["", "", "", "", "", ""]);
+      setOtpExpiresAt(Date.now() + response.expires_in_seconds * 1000);
+      setOtpCooldownUntil(Date.now() + response.cooldown_seconds * 1000);
     } catch (err: any) {
-      setError(err?.message || "Could not resend OTP");
+      setError(err?.message || "Could not resend the verification code.");
     } finally {
       setLoading(false);
     }
-  };
-
-  const openOtpFromPendingLogin = async () => {
-    setError(null);
-    setPendingLoginVerification(false);
-    setOtpCode("");
-    setOtpMaskedEmail(email.trim().toLowerCase());
-    setOtpInfo("Enter your 6-digit OTP or tap Resend OTP to receive a fresh verification code.");
-    setOtpStep(true);
   };
 
   return (
@@ -166,11 +221,11 @@ export function StudentAuthScreen() {
             {forgotPasswordMode
               ? "Forgot Password"
               : otpStep
-              ? "Verify Student Email"
+              ? "Verify Your Email"
               : `Student ${mode === "login" ? "Login" : "Registration"}`}
           </Text>
 
-          {!otpStep && !forgotPasswordMode && (
+          {!forgotPasswordMode && !otpPending && (
             <View style={styles.switchRow}>
               <TouchableOpacity
                 onPress={() => {
@@ -209,12 +264,13 @@ export function StudentAuthScreen() {
 
           <ErrorBanner message={error} />
 
-          {pendingLoginVerification && !otpStep && !forgotPasswordMode && (
+          {pendingLoginVerification && !forgotPasswordMode && !otpPending && (
             <View style={styles.pendingVerifyRow}>
               <PrimaryButton
-                title="Enter / Resend Email OTP"
+                title="Resend verification email"
                 variant="secondary"
-                onPress={openOtpFromPendingLogin}
+                onPress={handleResendVerification}
+                loading={loading}
               />
             </View>
           )}
@@ -234,49 +290,16 @@ export function StudentAuthScreen() {
                 setInfoMsg(msg);
               }}
             />
-          ) : otpStep ? (
+          ) : otpPending && !otpStep ? (
             <Card>
-              <Text style={styles.otpHeading}>6-Digit Email Verification</Text>
-              <Text style={styles.otpSubtitle}>
-                {otpInfo ||
-                  `Enter the 6-digit verification code sent to ${otpMaskedEmail || email.trim()}.`}
+              <Text style={styles.otpDescription}>
+                A six-digit verification code was sent to {email.trim().toLowerCase()}.
               </Text>
-              <Text style={styles.otpMeta}>Valid for 5 minutes • Single-use code</Text>
-              <LabeledInput
-                label="6-Digit OTP Code"
-                value={otpCode}
-                onChangeText={(txt) => setOtpCode(txt.replace(/\D/g, "").slice(0, 6))}
-                keyboardType="number-pad"
-                maxLength={6}
-                placeholder="e.g., 482910"
+              <PrimaryButton
+                title="Continue Email Verification"
+                onPress={() => setOtpStep(true)}
+                style={styles.secondaryButton}
               />
-              <View style={styles.otpActionStack}>
-                <PrimaryButton
-                  title="Verify & Activate Account"
-                  onPress={handleVerifyOtp}
-                  loading={loading}
-                />
-                <PrimaryButton
-                  title={
-                    resendCooldown > 0
-                      ? `Resend OTP (${resendCooldown}s)`
-                      : "Resend OTP"
-                  }
-                  variant="secondary"
-                  disabled={resendCooldown > 0 || loading}
-                  onPress={handleResendOtp}
-                />
-                <PrimaryButton
-                  title="Back to Registration"
-                  variant="outline"
-                  disabled={loading}
-                  onPress={() => {
-                    setOtpStep(false);
-                    setOtpCode("");
-                    setError(null);
-                  }}
-                />
-              </View>
             </Card>
           ) : (
             <Card>
@@ -326,7 +349,7 @@ export function StudentAuthScreen() {
                 </>
               )}
               <PrimaryButton
-                title={mode === "login" ? "Sign In as Student" : "Send Verification OTP"}
+                title={mode === "login" ? "Sign In as Student" : "Create Account"}
                 onPress={submit}
                 loading={loading}
               />
@@ -349,6 +372,86 @@ export function StudentAuthScreen() {
           )}
         </ScrollView>
       </KeyboardAvoidingView>
+      <Modal
+        visible={otpStep}
+        transparent
+        animationType="fade"
+        onRequestClose={closeOtpModal}
+      >
+        <View style={styles.modalBackdrop}>
+          <KeyboardAvoidingView
+            behavior={Platform.OS === "ios" ? "padding" : undefined}
+            style={styles.modalKeyboardAvoiding}
+          >
+            <View style={styles.modalCard}>
+              <TouchableOpacity
+                onPress={closeOtpModal}
+                accessibilityRole="button"
+                accessibilityLabel="Close email verification"
+                style={styles.modalClose}
+              >
+                <Text style={styles.modalCloseText}>Close</Text>
+              </TouchableOpacity>
+              <Text style={styles.modalTitle}>Verify Your Email</Text>
+              <Text style={styles.otpDescription}>
+                {infoMsg ||
+                  `Enter the six-digit code sent to ${email.trim().toLowerCase()}.`}
+              </Text>
+              <Text style={styles.digitInputLabel}>6-Digit Email Code</Text>
+              <View style={styles.digitsRow}>
+                {otpDigits.map((digit, index) => (
+                  <TextInput
+                    key={index}
+                    ref={(ref) => {
+                      otpDigitRefs.current[index] = ref;
+                    }}
+                    value={digit}
+                    onChangeText={(value) => handleOtpDigitChange(index, value)}
+                    onKeyPress={({ nativeEvent }) => {
+                      if (nativeEvent.key === "Backspace" && !otpDigits[index] && index > 0) {
+                        otpDigitRefs.current[index - 1]?.focus();
+                      }
+                    }}
+                    accessibilityLabel={`Verification code digit ${index + 1} of 6`}
+                    keyboardType="number-pad"
+                    maxLength={6}
+                    autoComplete={index === 0 ? "one-time-code" : "off"}
+                    textContentType={index === 0 ? "oneTimeCode" : "none"}
+                    selectTextOnFocus
+                    style={styles.digitInput}
+                  />
+                ))}
+              </View>
+              <ErrorBanner message={error} />
+              <Text style={styles.otpTiming}>
+                {expirySeconds > 0
+                  ? `Code expires in ${Math.floor(expirySeconds / 60)}:${String(
+                      expirySeconds % 60
+                    ).padStart(2, "0")}`
+                  : "Code expired. Request a new code to continue."}
+              </Text>
+              <PrimaryButton
+                title="Verify OTP"
+                onPress={handleVerifyRegistrationOtp}
+                loading={loading}
+                disabled={otpCode.length !== 6 || expirySeconds <= 0}
+              />
+              <PrimaryButton
+                title={
+                  resendCooldownSeconds > 0
+                    ? `Resend OTP (${resendCooldownSeconds}s)`
+                    : "Resend OTP"
+                }
+                variant="secondary"
+                onPress={handleResendRegistrationOtp}
+                loading={loading}
+                disabled={resendCooldownSeconds > 0}
+                style={styles.secondaryButton}
+              />
+            </View>
+          </KeyboardAvoidingView>
+        </View>
+      </Modal>
     </SafeAreaView>
   );
 }
@@ -374,10 +477,78 @@ const createStyles = (colors: ThemePalette) =>
     tabText: { fontWeight: "600", color: colors.textMuted },
     tabTextActive: { color: "#FFFFFF" },
     pendingVerifyRow: { marginBottom: spacing.md },
-    otpHeading: { fontSize: 18, fontWeight: "700", color: colors.text, marginBottom: 6 },
-    otpSubtitle: { fontSize: 13, color: colors.text, lineHeight: 19, marginBottom: 4 },
-    otpMeta: { fontSize: 12, color: colors.textMuted, marginBottom: spacing.md },
-    otpActionStack: { gap: 10, marginTop: spacing.xs },
+    otpDescription: {
+      color: colors.textMuted,
+      fontSize: 13,
+      lineHeight: 19,
+      marginBottom: spacing.md,
+    },
+    otpTiming: {
+      color: colors.textMuted,
+      fontSize: 12,
+      marginTop: -spacing.xs,
+      marginBottom: spacing.md,
+    },
+    secondaryButton: { marginTop: spacing.sm },
+    modalBackdrop: {
+      flex: 1,
+      justifyContent: "center",
+      alignItems: "center",
+      padding: spacing.md,
+      backgroundColor: "rgba(0, 0, 0, 0.68)",
+    },
+    modalKeyboardAvoiding: {
+      width: "100%",
+      alignItems: "center",
+    },
+    modalCard: {
+      width: "100%",
+      maxWidth: 420,
+      padding: spacing.md,
+      borderRadius: 16,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    modalClose: {
+      alignSelf: "flex-end",
+      paddingVertical: spacing.xs,
+      paddingHorizontal: spacing.sm,
+    },
+    modalCloseText: { color: colors.textMuted, fontSize: 14, fontWeight: "600" },
+    modalTitle: {
+      color: colors.text,
+      fontSize: 21,
+      fontWeight: "800",
+      textAlign: "center",
+      marginBottom: spacing.sm,
+    },
+    digitInputLabel: {
+      color: colors.text,
+      fontSize: 13,
+      fontWeight: "600",
+      marginBottom: spacing.xs,
+    },
+    digitsRow: {
+      flexDirection: "row",
+      justifyContent: "center",
+      gap: 8,
+      marginBottom: spacing.md,
+    },
+    digitInput: {
+      flex: 1,
+      maxWidth: 48,
+      height: 54,
+      padding: 0,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 10,
+      backgroundColor: colors.inputBg,
+      color: colors.text,
+      fontSize: 22,
+      fontWeight: "700",
+      textAlign: "center",
+    },
     infoBanner: {
       backgroundColor: colors.successBg,
       borderColor: colors.successBorder,

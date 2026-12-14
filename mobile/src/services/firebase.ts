@@ -66,6 +66,78 @@ export function getFirebaseAuthInstance(): FirebaseAuth.Auth | null {
   return authInstance;
 }
 
+function requireFirebaseAuth(): FirebaseAuth.Auth {
+  const auth = getFirebaseAuthInstance();
+  if (!auth) {
+    throw new Error(
+      "Firebase Authentication is not configured. Check the EXPO_PUBLIC_FIREBASE_* settings."
+    );
+  }
+  return auth;
+}
+
+export async function createFirebaseStudentUser(
+  email: string,
+  password: string
+): Promise<FirebaseAuth.User> {
+  const auth = requireFirebaseAuth();
+  let user: FirebaseAuth.User;
+  try {
+    user = (await FirebaseAuth.createUserWithEmailAndPassword(auth, email, password)).user;
+  } catch (error) {
+    if (
+      typeof error !== "object" ||
+      error === null ||
+      !("code" in error) ||
+      error.code !== "auth/email-already-in-use"
+    ) {
+      throw error;
+    }
+    user = (await FirebaseAuth.signInWithEmailAndPassword(auth, email, password)).user;
+  }
+  await FirebaseAuth.reload(user);
+  if (user.emailVerified) {
+    await FirebaseAuth.signOut(auth);
+    throw new Error("This email is already verified. Please sign in.");
+  }
+  return user;
+}
+
+export async function sendFirebaseStudentVerification(user: FirebaseAuth.User): Promise<void> {
+  await FirebaseAuth.sendEmailVerification(user);
+}
+
+export async function signInVerifiedFirebaseStudent(
+  email: string,
+  password: string
+): Promise<string> {
+  const auth = requireFirebaseAuth();
+  const user = (await FirebaseAuth.signInWithEmailAndPassword(auth, email, password)).user;
+  await FirebaseAuth.reload(user);
+  if (!user.emailVerified) {
+    await FirebaseAuth.signOut(auth);
+    throw new Error("Please verify your email using the Firebase link before signing in.");
+  }
+  return user.getIdToken(true);
+}
+
+export async function resendFirebaseStudentVerification(
+  email: string,
+  password: string
+): Promise<void> {
+  const auth = requireFirebaseAuth();
+  const user = (await FirebaseAuth.signInWithEmailAndPassword(auth, email, password)).user;
+  try {
+    await FirebaseAuth.reload(user);
+    if (user.emailVerified) {
+      throw new Error("Your email is already verified. Please sign in.");
+    }
+    await FirebaseAuth.sendEmailVerification(user);
+  } finally {
+    await FirebaseAuth.signOut(auth);
+  }
+}
+
 /**
  * Optionally authenticate with Firebase Auth alongside the primary FastAPI PostgreSQL session.
  * Never throws or blocks PostgreSQL login if Firebase client keys are unset or user does not exist yet.

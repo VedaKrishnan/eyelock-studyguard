@@ -36,6 +36,7 @@ async def _resolve_ollama_model_tag(
 async def call_ollama_chat(
     messages: list[dict[str, str]],
     expect_json: bool = False,
+    num_predict: int | None = None,
 ) -> tuple[str, str]:
     """Send a chat request to Ollama with Llama and return (content, model_name)."""
     settings = get_settings()
@@ -46,7 +47,9 @@ async def call_ollama_chat(
         "messages": messages,
         "stream": False,
         "keep_alive": "15m",
-        "options": {"num_predict": 900 if expect_json else 450},
+        "options": {
+            "num_predict": num_predict if num_predict is not None else (900 if expect_json else 450)
+        },
     }
     if expect_json:
         payload["format"] = "json"
@@ -142,25 +145,45 @@ async def generate_topic_quiz(
     topic_title: str | None,
     education_level: str,
     curriculum: str,
-    num_questions: int = 5,
+    num_questions: int = 10,
+    study_context: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
     """Generate a topic-based multiple-choice quiz via Ollama Llama and validate schema."""
     focus_topic = topic_title or chapter_name
+    easy_count = num_questions // 3
+    difficult_count = num_questions // 3
+    medium_count = num_questions - easy_count - difficult_count
+    source_context = (
+        "\n\nStudent study materials and captured session content:\n"
+        f"{study_context.strip()}\n"
+        if study_context.strip()
+        else "\n\nNo uploaded study material or captured session content was available."
+    )
     prompt = (
         f"Generate exactly {num_questions} multiple-choice questions for a student studying:\n"
         f"- Subject: {subject_name}\n"
         f"- Chapter: {chapter_name}\n"
         f"- Topic focus: {focus_topic}\n"
         f"- Education level: {education_level or 'High School / Undergraduate'}\n"
-        f"- Curriculum: {curriculum or 'General'}\n\n"
+        f"- Curriculum: {curriculum or 'General'}\n"
+        f"{source_context}\n"
+        "Ground questions in the selected subject, topic, and any supplied source content. "
+        "When source content is supplied, use its facts rather than inventing details. "
+        "Include a balanced mix of easy, medium, and difficult questions with at least "
+        f"{easy_count} easy, {medium_count} medium, and {difficult_count} difficult questions.\n"
+        "Every question must have exactly four distinct, meaningful answer choices, one "
+        "correct_index from 0 to 3, and no blank or label-only options. Use difficulty values "
+        '"easy", "medium", or "difficult".\n\n'
         "Return strict JSON matching this schema:\n"
         "{\n"
         '  "questions": [\n'
         "    {\n"
         '      "question_text": "string",\n'
         '      "topic_label": "specific sub-topic name",\n'
-        '      "options": ["option A", "option B", "option C", "option D"],\n'
+        '      "options": ["distinct substantive choice one", "distinct substantive choice two", '
+        '"distinct substantive choice three", "distinct substantive choice four"],\n'
         '      "correct_index": 0,\n'
+        '      "difficulty": "easy",\n'
         '      "explanation": "brief explanation of why the answer is correct"\n'
         "    }\n"
         "  ]\n"
@@ -176,6 +199,7 @@ async def generate_topic_quiz(
             {"role": "user", "content": prompt},
         ],
         expect_json=True,
+        num_predict=max(1800, num_questions * 180),
     )
 
     try:
@@ -198,10 +222,14 @@ async def generate_topic_quiz(
             not q_text
             or not isinstance(options, list)
             or len(options) != 4
-            or not isinstance(correct_index, int)
+            or any(not isinstance(option, str) for option in options)
+            or type(correct_index) is not int
             or correct_index not in (0, 1, 2, 3)
         ):
             continue
+        difficulty = str(item.get("difficulty") or "medium").strip().lower()
+        if difficulty == "hard":
+            difficulty = "difficult"
         validated.append(
             {
                 "question_text": q_text,
@@ -209,6 +237,7 @@ async def generate_topic_quiz(
                 "options": [str(opt).strip() for opt in options],
                 "correct_index": correct_index,
                 "explanation": str(item.get("explanation", "")).strip(),
+                "difficulty": difficulty,
             }
         )
 

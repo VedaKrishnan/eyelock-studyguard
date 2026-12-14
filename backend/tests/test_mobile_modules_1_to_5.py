@@ -9,12 +9,13 @@ from app.services.email_service import (
     dispatch_due_periodic_summaries,
     send_periodic_summary_to_parents,
 )
+from conftest import register_verified_student
 
 
 def _reg_student(client, email: str, name: str):
-    res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    data = register_verified_student(
+        client,
+        {
             "email": email,
             "password": "Password123!",
             "full_name": name,
@@ -23,8 +24,6 @@ def _reg_student(client, email: str, name: str):
             "course": "Science",
         },
     )
-    assert res.status_code == 201
-    data = res.json()
     return data["access_token"], UUID(data["user"]["id"])
 
 

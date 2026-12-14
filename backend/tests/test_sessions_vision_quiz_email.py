@@ -1,5 +1,7 @@
 import base64
 from datetime import date
+import json
+import re
 from unittest.mock import AsyncMock, patch
 
 import cv2
@@ -7,7 +9,9 @@ import numpy as np
 
 from app.core.config import get_settings
 from app.models.notification import EmailDeliveryLog, EmailDeliveryStatus, EmailReportType
+from app.services import email_service
 from app.services.email_service import dispatch_email_log
+from conftest import register_verified_student
 
 
 def _make_jpeg_b64(brightness: int = 120) -> str:
@@ -17,11 +21,13 @@ def _make_jpeg_b64(brightness: int = 120) -> str:
     return base64.b64encode(buf.tobytes()).decode("ascii")
 
 
-def test_session_warnings_beep_quiz_analytics_and_parent_email(client, db_session):
+def test_session_warnings_beep_quiz_analytics_and_parent_email(
+    client, db_session, monkeypatch
+):
     # Setup student + linked parent
-    s_res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s_res = register_verified_student(
+        client,
+        {
             "email": "study@example.com",
             "password": "Password123!",
             "full_name": "Maya Study",
@@ -29,7 +35,7 @@ def test_session_warnings_beep_quiz_analytics_and_parent_email(client, db_sessio
             "curriculum": "BSc CS",
             "course": "Algorithms",
         },
-    ).json()
+    )
     s_token = s_res["access_token"]
     s_id = s_res["user"]["id"]
     s_headers = {"Authorization": f"Bearer {s_token}"}
@@ -45,6 +51,28 @@ def test_session_warnings_beep_quiz_analytics_and_parent_email(client, db_sessio
         },
     ).json()
     p_headers = {"Authorization": f"Bearer {p_res['access_token']}"}
+
+    monkeypatch.setenv("SMTP_HOST", "smtp.mock.local")
+    monkeypatch.setenv("SMTP_FROM_EMAIL", "security@eyelock.test")
+    get_settings.cache_clear()
+    delivered = []
+
+    def fake_send(log, pdf_bytes=None, *, log_errors=True):
+        delivered.append(log.body_text)
+        return True, None
+
+    monkeypatch.setattr(email_service, "_attempt_smtp_send", fake_send)
+    otp = client.post("/api/v1/parent/verify-email", headers=p_headers)
+    assert otp.status_code == 200
+    code = re.search(r"Verification Code \(OTP\):\s*(\d{6})", delivered[0])
+    assert code is not None
+    verified = client.post(
+        "/api/v1/parent/verify-email/confirm",
+        headers=p_headers,
+        json={"code": code.group(1)},
+    )
+    assert verified.status_code == 200
+    assert verified.json()["email_verified"] is True
 
     subj = client.post(
         "/api/v1/student/subjects",
@@ -113,16 +141,33 @@ def test_session_warnings_beep_quiz_analytics_and_parent_email(client, db_sessio
     assert ended.json()["warning_count"] == 3
 
     # Generate topic quiz with mocked Ollama Llama JSON response
-    mock_quiz_json = (
-        '{"questions": ['
-        '{"question_text": "What does memoization store?", "topic_label": "Memoization", '
-        '"options": ["Subproblem results", "Only base cases", "Sorting keys", "Network logs"], '
-        '"correct_index": 0, "explanation": "Memoization caches overlapping subproblems."},'
-        '{"question_text": "Tabulation uses which approach?", "topic_label": "Tabulation", '
-        '"options": ["Random walk", "Bottom-up iteration", "Backtracking only", "Greedy swap"], '
-        '"correct_index": 1, "explanation": "Tabulation fills a DP table bottom-up."}'
-        "]}"
-    )
+    mock_questions = []
+    for index in range(10):
+        is_memoization = index < 5
+        mock_questions.append(
+            {
+                "question_text": (
+                    f"Which dynamic programming approach is described in example {index + 1}?"
+                ),
+                "topic_label": "Memoization" if is_memoization else "Tabulation",
+                "options": [
+                    "Store solved subproblem results for reuse",
+                    "Build a solution table from smaller subproblems",
+                    "Discard intermediate results after every step",
+                    "Replace recurrence relations with random choices",
+                ],
+                "correct_index": 0 if is_memoization else 1,
+                "difficulty": (
+                    "easy" if index < 3 else "medium" if index < 7 else "difficult"
+                ),
+                "explanation": (
+                    "Memoization caches solved subproblems."
+                    if is_memoization
+                    else "Tabulation fills a table from smaller subproblems."
+                ),
+            }
+        )
+    mock_quiz_json = json.dumps({"questions": mock_questions})
     with patch(
         "app.services.ollama_service.call_ollama_chat",
         new=AsyncMock(return_value=(mock_quiz_json, "llama3.2")),
@@ -130,22 +175,25 @@ def test_session_warnings_beep_quiz_analytics_and_parent_email(client, db_sessio
         quiz_res = client.post(f"/api/v1/sessions/{session_id}/quiz/generate", headers=s_headers)
     assert quiz_res.status_code == 200
     quiz = quiz_res.json()
-    assert len(quiz["questions"]) == 2
+    assert len(quiz["questions"]) == 10
 
-    # Submit 1 right, 1 wrong -> 50%, Tabulation flagged as weak topic
+    # Submit 5 right and 5 wrong -> 50%, Tabulation flagged as weak topic
     submit_res = client.post(
         f"/api/v1/quizzes/{quiz['id']}/submit",
         headers=s_headers,
         json={
             "answers": [
-                {"question_id": quiz["questions"][0]["id"], "selected_index": 0},
-                {"question_id": quiz["questions"][1]["id"], "selected_index": 0},
+                {
+                    "question_id": question["id"],
+                    "selected_index": 0,
+                }
+                for question in quiz["questions"]
             ]
         },
     )
     assert submit_res.status_code == 200
     result = submit_res.json()
-    assert result["score"] == 1.0
+    assert result["score"] == 5.0
     assert result["percentage"] == 50.0
     assert len(result["weak_topics"]) == 1
     assert result["weak_topics"][0]["topic_label"] == "Tabulation"

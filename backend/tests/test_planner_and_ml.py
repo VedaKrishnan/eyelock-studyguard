@@ -11,6 +11,7 @@ from app.services.planner_ml_service import (
     PlannerMLService,
 )
 from ml.train_planner_models import train_planner_suite, validate_and_load_planner_csv
+from conftest import register_verified_student
 
 
 def _to_min(hhmm: str) -> int:
@@ -19,10 +20,10 @@ def _to_min(hhmm: str) -> int:
 
 
 def test_exam_planner_prioritizes_weak_subject_and_reschedules_missed(client):
-    token = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "planner@example.com", "password": "Password123!", "full_name": "Planner User"},
-    ).json()["access_token"]
+    token = register_verified_student(
+        client,
+        {"email": "planner@example.com", "password": "Password123!", "full_name": "Planner User"},
+    )["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     weak_subj = client.post(
@@ -109,10 +110,10 @@ def test_exam_planner_prioritizes_weak_subject_and_reschedules_missed(client):
 
 
 def test_ml_planner_predictions_conflict_free_timetable_mock_adaptation_and_tasks(client):
-    token = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "mlplanner@example.com", "password": "Password123!", "full_name": "ML Planner"},
-    ).json()["access_token"]
+    token = register_verified_student(
+        client,
+        {"email": "mlplanner@example.com", "password": "Password123!", "full_name": "ML Planner"},
+    )["access_token"]
     headers = {"Authorization": f"Bearer {token}"}
 
     # 1. Create two subjects: one with missing previous marks, one with high inputs

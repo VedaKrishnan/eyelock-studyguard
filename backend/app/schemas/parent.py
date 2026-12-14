@@ -45,6 +45,10 @@ class ParentEmailPreferencesOut(BaseModel):
     receive_email_reports_any_link: bool
 
 
+class ParentEmailOtpVerifyRequest(BaseModel):
+    code: str = Field(min_length=6, max_length=6, pattern=r"^\d{6}$")
+
+
 class ParentEmailPreferencesUpdate(BaseModel):
     email_frequency: str | None = Field(
         default=None,

@@ -807,6 +807,10 @@ def queue_and_send_parent_report(
         normalized_email = recipient_email.strip().lower()
         if not normalized_email or not _EMAIL_FORMAT_RE.match(normalized_email):
             return
+        if parent_user is not None and (
+            not parent_user.is_active or not parent_user.email_verified
+        ):
+            return
         if normalized_email in processed_emails:
             return
         if parent_user is not None and not _parent_allows_report(db, parent_user.id, report_type, force_manual=force_manual):
@@ -872,10 +876,32 @@ def queue_and_send_parent_report(
         prof_email = profile.parent_email.strip().lower()
         if prof_email not in processed_emails and _EMAIL_FORMAT_RE.match(prof_email):
             matched_parent = db.scalar(
-                select(User).where(User.email == prof_email, User.role == UserRole.PARENT, User.is_active.is_(True))
+                select(User).where(
+                    User.email == prof_email,
+                    User.role == UserRole.PARENT,
+                    User.is_active.is_(True),
+                    User.email_verified.is_(True),
+                )
             )
             dedup_tag = str(matched_parent.id) if matched_parent is not None else f"email_{prof_email}"
-            _enqueue_for_recipient(matched_parent, prof_email, dedup_tag)
+            if profile.parent_email_verified:
+                matching_link = (
+                    db.scalar(
+                        select(ParentStudentLink).where(
+                            ParentStudentLink.parent_id == matched_parent.id,
+                            ParentStudentLink.student_id == student_id,
+                        )
+                    )
+                    if matched_parent is not None
+                    else None
+                )
+                if (
+                    matching_link is not None
+                    and not matching_link.receive_email_reports
+                    and not force_manual
+                ):
+                    return logs
+                _enqueue_for_recipient(matched_parent, prof_email, dedup_tag)
 
     return logs
 
@@ -1626,10 +1652,12 @@ def send_periodic_summary_to_parents(
         f"<td style='padding:6px 0; color:#0f172a;'>{html.escape(v)}</td></tr>"
         for k, v in metrics
     )
+    rows_text = "\n".join(f"{key}: {value}" for key, value in metrics)
     body_html, body_text = _build_email_shell(
         title=f"{label}: {student_name}",
         subtitle="Real study metrics recorded in EyeLock StudyGuard.",
         rows_html=rows,
+        rows_text=rows_text,
         comparison_text=comp_text,
         improvement_areas=improvements,
         chart_png_bytes=chart_png,
@@ -1660,13 +1688,18 @@ def dispatch_due_periodic_summaries(db: Session, reference_date: date | None = N
     linked_ids = set(
         db.scalars(
             select(ParentStudentLink.student_id)
+            .join(User, User.id == ParentStudentLink.parent_id)
             .where(ParentStudentLink.receive_email_reports.is_(True))
+            .where(User.is_active.is_(True), User.email_verified.is_(True))
             .distinct()
         ).all()
     )
     profile_ids = set(
         db.scalars(
-            select(StudentProfile.user_id).where(StudentProfile.parent_email.is_not(None))
+            select(StudentProfile.user_id).where(
+                StudentProfile.parent_email.is_not(None),
+                StudentProfile.parent_email_verified.is_(True),
+            )
         ).all()
     )
     student_ids = list(linked_ids | profile_ids)
@@ -1760,6 +1793,13 @@ async def send_parent_email_verification_async(
     verify_base_url: str,
 ) -> tuple[EmailDeliveryLog, dict[str, Any]]:
     """Generate one-time OTP + secure link and send verification email to saved parent_email."""
+    locked_profile = db.scalar(
+        select(StudentProfile)
+        .where(StudentProfile.id == profile.id)
+        .with_for_update()
+    )
+    if locked_profile is not None:
+        profile = locked_profile
     if not profile.parent_email or not profile.parent_email.strip():
         raise ValueError("Please enter and save a parent email address first.")
 
@@ -1767,10 +1807,23 @@ async def send_parent_email_verification_async(
     settings = get_settings()
     clean_base = settings.resolve_public_backend_url(verify_base_url)
 
+    now = datetime.now(timezone.utc)
+    last_sent = profile.parent_email_last_sent_at
+    if last_sent is not None:
+        if last_sent.tzinfo is None:
+            last_sent = last_sent.replace(tzinfo=timezone.utc)
+        remaining = PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS - (
+            now - last_sent
+        ).total_seconds()
+        if remaining > 0:
+            wait_seconds = max(1, int(remaining + 0.999))
+            raise ParentEmailOtpCooldownError(
+                f"Please wait {wait_seconds} seconds before requesting another verification code."
+            )
+
     otp_code = f"{secrets.randbelow(900000) + 100000}"
     raw_token = secrets.token_urlsafe(24)
-    now = datetime.now(timezone.utc)
-    expires_at = now + timedelta(minutes=30)
+    expires_at = now + timedelta(seconds=PARENT_EMAIL_OTP_TTL_SECONDS)
 
     context = f"{student.id}:{normalized_email}"
     profile.parent_email_verified = False
@@ -1778,6 +1831,7 @@ async def send_parent_email_verification_async(
     profile.parent_email_otp_hash = _hash_verification_secret(otp_code, context=context)
     profile.parent_email_token_hash = _hash_verification_secret(raw_token, context="link")
     profile.parent_email_otp_expires_at = expires_at
+    profile.parent_email_otp_attempts = 0
     profile.parent_email_last_sent_at = now
     db.commit()
     db.refresh(profile)
@@ -1788,7 +1842,7 @@ async def send_parent_email_verification_async(
         ("Student Name", student.full_name),
         ("Parent Email", mask_email_address(normalized_email) or normalized_email),
         ("Verification Code (OTP)", otp_code),
-        ("Code Expires In", "30 minutes"),
+        ("Code Expires In", "5 minutes"),
     ]
     rows_html, rows_text = _format_metrics_rows(metrics)
     rows_html += (
@@ -1809,12 +1863,12 @@ async def send_parent_email_verification_async(
         rows_html=rows_html,
         rows_text=rows_text,
         notes=(
+            "The verification code and link expire in 5 minutes. "
             "If you did not expect this verification request, you can safely ignore this email. "
             "No exam scores are shared until verification is completed."
         ),
     )
 
-    settings = get_settings()
     matched_parent = db.scalar(
         select(User).where(
             User.email == normalized_email,
@@ -1828,10 +1882,10 @@ async def send_parent_email_verification_async(
         recipient_email=normalized_email,
         report_type=EmailReportType.PARENT_VERIFICATION,
         subject_line="EyeLock StudyGuard \u2013 Verify Parent Email Address",
-        body_html=body_html,
-        body_text=body_text,
+        body_html="Parent verification email body redacted.",
+        body_text="Parent verification email body redacted.",
         status=EmailDeliveryStatus.PENDING,
-        max_retries=settings.EMAIL_MAX_RETRIES,
+        max_retries=0,
         dedup_key=f"verify:{student.id}:{int(now.timestamp())}"[:180],
         source_type="parent_verification",
         has_pdf_attachment=False,
@@ -1840,12 +1894,60 @@ async def send_parent_email_verification_async(
     db.commit()
     db.refresh(log)
 
-    dispatched = await dispatch_email_log_async(db, log, pdf_bytes=None)
+    if not settings.email_delivery_configured:
+        log.status = EmailDeliveryStatus.SKIPPED_UNCONFIGURED
+        missing = ", ".join(settings.smtp_missing_fields) or "SMTP configuration"
+        log.last_error = f"Email delivery configuration is incomplete (missing: {missing})."
+        profile.parent_email_otp_hash = None
+        profile.parent_email_token_hash = None
+        profile.parent_email_otp_expires_at = None
+        profile.parent_email_otp_attempts = 0
+        db.commit()
+        db.refresh(log)
+        dispatched = log
+    else:
+        outgoing_email = EmailDeliveryLog(
+            parent_id=matched_parent.id if matched_parent is not None else None,
+            student_id=student.id,
+            recipient_email=normalized_email,
+            report_type=EmailReportType.PARENT_VERIFICATION,
+            subject_line=log.subject_line,
+            body_html=body_html,
+            body_text=body_text,
+            status=EmailDeliveryStatus.PENDING,
+            max_retries=0,
+            has_pdf_attachment=False,
+        )
+        sent, error = await asyncio.to_thread(
+            _attempt_smtp_send,
+            outgoing_email,
+            None,
+            log_errors=False,
+        )
+        if sent:
+            log.status = EmailDeliveryStatus.SENT
+            log.sent_at = datetime.now(timezone.utc)
+            log.last_error = None
+        else:
+            log.status = EmailDeliveryStatus.FAILED
+            safe_error = _scrub_secrets(error, settings)
+            for secret in (otp_code, raw_token):
+                if secret:
+                    safe_error = safe_error.replace(secret, "[REDACTED]")
+            log.last_error = safe_error or "Email delivery failed."
+            profile.parent_email_otp_hash = None
+            profile.parent_email_token_hash = None
+            profile.parent_email_otp_expires_at = None
+            profile.parent_email_otp_attempts = 0
+        db.commit()
+        db.refresh(log)
+        dispatched = log
+
     summary = build_email_status_summary(log=dispatched, recipient_email=normalized_email)
     if dispatched.status == EmailDeliveryStatus.SENT:
         summary["message"] = (
             f"Verification email sent to {mask_email_address(normalized_email)}. "
-            "Enter the 6-digit code or click the verification link in the inbox."
+            "Enter the 6-digit code or click the verification link within 5 minutes."
         )
     return dispatched, summary
 
@@ -1860,6 +1962,14 @@ def verify_parent_email_with_code(
     """Validate 6-digit one-time verification code and mark parent_email verified."""
     if not profile.parent_email or not profile.parent_email.strip():
         raise ValueError("No parent email is saved on this profile.")
+    if profile.parent_email_otp_attempts >= PARENT_EMAIL_OTP_MAX_ATTEMPTS:
+        profile.parent_email_otp_hash = None
+        profile.parent_email_token_hash = None
+        profile.parent_email_otp_expires_at = None
+        db.commit()
+        raise ParentEmailOtpAttemptLimitError(
+            "Maximum incorrect verification attempts reached. Request a new code."
+        )
     if not profile.parent_email_otp_hash or not profile.parent_email_otp_expires_at:
         raise ValueError("No active verification request found. Please send a verification email first.")
 
@@ -1867,19 +1977,35 @@ def verify_parent_email_with_code(
     expires = profile.parent_email_otp_expires_at
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=timezone.utc)
-    if now > expires:
+    if now >= expires:
+        profile.parent_email_otp_hash = None
+        profile.parent_email_token_hash = None
+        profile.parent_email_otp_expires_at = None
+        db.commit()
         raise ValueError("Verification code has expired. Please resend a new verification email.")
 
     normalized_email = validate_recipient_email(profile.parent_email)
     expected_hash = _hash_verification_secret(code.strip(), context=f"{student.id}:{normalized_email}")
     if not hmac.compare_digest(expected_hash, profile.parent_email_otp_hash):
-        raise ValueError("Invalid verification code.")
+        profile.parent_email_otp_attempts += 1
+        remaining = PARENT_EMAIL_OTP_MAX_ATTEMPTS - profile.parent_email_otp_attempts
+        if remaining <= 0:
+            profile.parent_email_otp_hash = None
+            profile.parent_email_token_hash = None
+            profile.parent_email_otp_expires_at = None
+            db.commit()
+            raise ParentEmailOtpAttemptLimitError(
+                "Maximum incorrect verification attempts reached. Request a new code."
+            )
+        db.commit()
+        raise ValueError(f"Invalid verification code. {remaining} attempt(s) remaining.")
 
     profile.parent_email_verified = True
     profile.parent_email_verified_at = now
     profile.parent_email_otp_hash = None
     profile.parent_email_token_hash = None
     profile.parent_email_otp_expires_at = None
+    profile.parent_email_otp_attempts = 0
     db.commit()
     db.refresh(profile)
     return profile
@@ -1890,6 +2016,17 @@ STUDENT_OTP_RESEND_COOLDOWN_SECONDS = 60
 STUDENT_OTP_MAX_ATTEMPTS = 5
 STUDENT_OTP_MAX_RESENDS = 5
 STUDENT_OTP_RESEND_WINDOW_SECONDS = 3600
+PARENT_EMAIL_OTP_TTL_SECONDS = 300
+PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS = 60
+PARENT_EMAIL_OTP_MAX_ATTEMPTS = 5
+
+
+class ParentEmailOtpCooldownError(ValueError):
+    """Raised when a parent-email OTP is requested before its resend cooldown ends."""
+
+
+class ParentEmailOtpAttemptLimitError(ValueError):
+    """Raised when a parent-email OTP has exhausted its incorrect-attempt allowance."""
 
 
 async def _send_user_security_otp_async(
@@ -2043,8 +2180,30 @@ async def send_password_reset_otp_async(
     )
 
 
+async def send_parent_account_email_verification_otp_async(
+    db: Session,
+    *,
+    parent: User,
+) -> EmailDeliveryLog:
+    """Send an OTP to a parent's registered account email without persisting its body."""
+    return await _send_user_security_otp_async(
+        db,
+        user=parent,
+        purpose="parent-email-verification",
+        report_type=EmailReportType.PARENT_VERIFICATION,
+        subject_line="EyeLock StudyGuard – Verify Your Parent Email",
+        title="Verify Your Parent Email",
+        subtitle="Use this 6-digit one-time code to verify your EyeLock StudyGuard parent account.",
+        notes=(
+            "This code expires in 5 minutes and can only be used once. "
+            "If you did not request verification, you can ignore this email."
+        ),
+        source_type="parent_account_verification",
+    )
+
+
 def hash_user_security_otp(*, purpose: str, user_id: UUID, email: str, code: str) -> str:
-    """Compute keyed HMAC hash for student registration or password reset OTP comparison."""
+    """Compute keyed HMAC hash for user security OTP comparison."""
     normalized_email = validate_recipient_email(email)
     return _hash_verification_secret(code.strip(), context=f"{purpose}:{user_id}:{normalized_email}")
 
@@ -2084,6 +2243,7 @@ def verify_parent_email_with_link_token(db: Session, *, token: str) -> StudentPr
     profile.parent_email_otp_hash = None
     profile.parent_email_token_hash = None
     profile.parent_email_otp_expires_at = None
+    profile.parent_email_otp_attempts = 0
     db.commit()
     db.refresh(profile)
     return profile

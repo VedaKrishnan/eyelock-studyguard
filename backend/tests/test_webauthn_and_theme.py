@@ -7,6 +7,7 @@ from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec
 
 from app.services.webauthn_service import b64url_encode
+from conftest import register_verified_student
 
 
 def _cbor_encode_bytes(b: bytes) -> bytes:
@@ -45,9 +46,9 @@ def _cbor_encode_map(items: list[tuple[bytes, bytes]]) -> bytes:
 
 def test_webauthn_passkey_lifecycle_and_theme_preference(client):
     # 1. Register and sign in student first (passkey registration requires verified session)
-    reg_res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    reg_res = register_verified_student(
+        client,
+        {
             "email": "passkey.student@eyelock.edu",
             "password": "StrongPass123!",
             "full_name": "Passkey Student",
@@ -56,8 +57,7 @@ def test_webauthn_passkey_lifecycle_and_theme_preference(client):
             "course": "Physics",
         },
     )
-    assert reg_res.status_code == 201, reg_res.text
-    token = reg_res.json()["access_token"]
+    token = reg_res["access_token"]
     headers = {
         "Authorization": f"Bearer {token}",
         "Origin": "http://localhost:3000",

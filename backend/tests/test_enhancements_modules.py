@@ -14,6 +14,7 @@ from app.models.notification import NotificationLog
 from app.models.session import AttentionSample, DistractionEvent, SessionStatus, StudySession
 from app.models.user import DeviceToken, User
 from app.services.email_service import STUDENT_OTP_MAX_ATTEMPTS
+from conftest import register_verified_student
 from app.services.fcm_service import compute_smart_study_reminders
 
 
@@ -71,12 +72,11 @@ class _ResetSmtpServer:
 
 
 def test_forgot_password_change_password_logout_all_and_account_delete(client, db_session, monkeypatch, caplog):
-    reg = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "sec.student@example.com", "password": "Password123!", "full_name": "Security User"},
+    reg = register_verified_student(
+        client,
+        {"email": "sec.student@example.com", "password": "Password123!", "full_name": "Security User"},
     )
-    assert reg.status_code == 201
-    tok1 = reg.json()["access_token"]
+    tok1 = reg["access_token"]
     h1 = {"Authorization": f"Bearer {tok1}"}
 
     # Register an FCM device token to verify cleanup on security actions
@@ -214,10 +214,10 @@ def test_forgot_password_change_password_logout_all_and_account_delete(client, d
 
 
 def test_streaks_session_summary_privacy_and_smart_reminders(client, db_session):
-    reg = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "study.metrics@example.com", "password": "Password123!", "full_name": "Metric Student"},
-    ).json()
+    reg = register_verified_student(
+        client,
+        {"email": "study.metrics@example.com", "password": "Password123!", "full_name": "Metric Student"},
+    )
     tok = reg["access_token"]
     sid = UUID(reg["user"]["id"])
     headers = {"Authorization": f"Bearer {tok}"}

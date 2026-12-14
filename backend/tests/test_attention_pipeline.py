@@ -26,19 +26,19 @@ from app.services.ml_service import (
 )
 from app.services.vision_service import ATTENTION_DISCLAIMER, vision_analyzer
 from ml.train_attention_model import train_compare_and_evaluate, validate_and_load_csv
+from conftest import register_verified_student
 
 
 def _setup_student_session(client) -> tuple[dict[str, str], str]:
-    reg = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    reg = register_verified_student(
+        client,
+        {
             "email": "attention.tester@example.com",
             "password": "StrongPassword123!",
             "full_name": "Attention Tester",
         },
     )
-    assert reg.status_code == 201, reg.text
-    headers = {"Authorization": f"Bearer {reg.json()['access_token']}"}
+    headers = {"Authorization": f"Bearer {reg['access_token']}"}
 
     sub = client.post(
         "/api/v1/student/subjects",

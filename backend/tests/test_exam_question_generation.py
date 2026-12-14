@@ -1,13 +1,14 @@
 import pytest
 
 from app.services.quiz_bank_service import generate_fallback_topic_quiz
+from conftest import register_verified_student
 
 
 @pytest.mark.asyncio
 async def test_exam_fills_partial_generated_questions(client, monkeypatch):
-    registration = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    registration = register_verified_student(
+        client,
+        {
             "email": "partial_exam@example.com",
             "password": "Password123!",
             "full_name": "Partial Exam",
@@ -16,8 +17,7 @@ async def test_exam_fills_partial_generated_questions(client, monkeypatch):
             "course": "Physics",
         },
     )
-    assert registration.status_code == 201
-    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    headers = {"Authorization": f"Bearer {registration['access_token']}"}
     subject = client.post(
         "/api/v1/student/subjects",
         headers=headers,

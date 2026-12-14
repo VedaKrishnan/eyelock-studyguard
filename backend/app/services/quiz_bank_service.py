@@ -1,11 +1,94 @@
+import re
 from typing import Any
+
+
+def _difficulty_counts(num_questions: int) -> dict[str, int]:
+    easy = num_questions // 3
+    difficult = num_questions // 3
+    return {
+        "easy": easy,
+        "medium": num_questions - easy - difficult,
+        "difficult": difficult,
+    }
+
+
+def _is_placeholder_option(option: str) -> bool:
+    normalized = re.sub(r"[\s:.-]+", "", option).casefold()
+    return (
+        not normalized
+        or re.fullmatch(r"(?:option|answer)?[a-d]", normalized) is not None
+        or normalized in {"none", "null", "n/a", "na", "tbd", "placeholder"}
+    )
+
+
+def validate_generated_quiz(
+    items: list[dict[str, Any]],
+    num_questions: int,
+) -> list[dict[str, Any]]:
+    """Reject incomplete or malformed MCQ sets before they are persisted or shown."""
+    if len(items) != num_questions:
+        raise ValueError(f"Expected {num_questions} questions; received {len(items)}.")
+
+    validated: list[dict[str, Any]] = []
+    seen_questions: set[str] = set()
+    difficulty_counts = {level: 0 for level in ("easy", "medium", "difficult")}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("A generated question was malformed.")
+
+        question_text = item.get("question_text")
+        options = item.get("options")
+        correct_index = item.get("correct_index")
+        difficulty = str(item.get("difficulty", "")).strip().lower()
+        if difficulty == "hard":
+            difficulty = "difficult"
+        if (
+            not isinstance(question_text, str)
+            or not question_text.strip()
+            or question_text.strip().casefold() in seen_questions
+            or not isinstance(options, list)
+            or len(options) != 4
+            or any(not isinstance(option, str) for option in options)
+            or type(correct_index) is not int
+            or correct_index not in range(4)
+            or difficulty not in difficulty_counts
+        ):
+            raise ValueError("A generated question failed validation.")
+
+        normalized_options = [option.strip() for option in options]
+        folded_options = [re.sub(r"\s+", " ", option).casefold() for option in normalized_options]
+        if (
+            any(_is_placeholder_option(option) for option in normalized_options)
+            or len(set(folded_options)) != 4
+        ):
+            raise ValueError("A generated question has empty, placeholder, or duplicate options.")
+
+        seen_questions.add(question_text.strip().casefold())
+        difficulty_counts[difficulty] += 1
+        validated.append(
+            {
+                **item,
+                "question_text": question_text.strip(),
+                "topic_label": str(item.get("topic_label") or "General Study").strip()[:160],
+                "options": normalized_options,
+                "correct_index": correct_index,
+                "explanation": str(item.get("explanation") or "").strip(),
+                "difficulty": difficulty,
+            }
+        )
+
+    required_counts = _difficulty_counts(num_questions)
+    if any(difficulty_counts[level] < required_counts[level] for level in required_counts):
+        raise ValueError("The generated questions do not include the required difficulty mix.")
+    return validated
 
 
 def generate_fallback_topic_quiz(
     subject_name: str,
     chapter_name: str,
     topic_title: str | None = None,
-    num_questions: int = 5,
+    num_questions: int = 10,
+    study_context: str = "",
 ) -> tuple[list[dict[str, Any]], str]:
     """Deterministic domain-aware fallback MCQ bank used when Ollama AI is unavailable."""
     subject = (subject_name or "General Study").strip()
@@ -224,7 +307,7 @@ def generate_fallback_topic_quiz(
             "topic_label": f"{chapter} — Targeted Revision",
             "options": [
                 "Focus extra revision time on those weak sub-topics using worked examples",
-                "Skip {chapter} completely and review your easiest subject instead",
+                f"Skip {chapter} completely and review your easiest subject instead",
                 "Only memorize the question wording",
                 "Avoid testing yourself again on {chapter}",
             ],
@@ -362,6 +445,58 @@ def generate_fallback_topic_quiz(
         for question_text, topic_label, explanation in additional_prompts
     )
 
-    pool = domain_bank + generic_tail
+    context_questions: list[dict[str, Any]] = []
+    context_body = "\n".join(
+        line.strip()
+        for line in study_context.splitlines()
+        if line.strip() and not (line.strip().startswith("[") and line.strip().endswith("]"))
+    )
+    context_sentences = re.split(r"(?<=[.!?])\s+|\n+", context_body)
+    distinct_sentences: list[str] = []
+    seen_sentences: set[str] = set()
+    for sentence in context_sentences:
+        clean_sentence = re.sub(r"\s+", " ", sentence).strip()
+        key = clean_sentence.casefold()
+        if len(clean_sentence) < 35 or key in seen_sentences:
+            continue
+        seen_sentences.add(key)
+        distinct_sentences.append(clean_sentence[:500])
+        if len(distinct_sentences) == 3:
+            break
+
+    for index, statement in enumerate(distinct_sentences, start=1):
+        options = [
+            statement,
+            f"The session material recommends disregarding this concept when studying {topic}.",
+            f"The session material states that the opposite conclusion applies to {topic}.",
+            f"The session material connects this statement only to an unrelated subject.",
+        ]
+        correct_index = (index - 1) % len(options)
+        options[0], options[correct_index] = options[correct_index], options[0]
+        context_questions.append(
+            {
+                "question_text": (
+                    f"Which statement is directly supported by the session content "
+                    f"about {topic} (source item {index})?"
+                ),
+                "topic_label": f"{topic} — Session Content {index}",
+                "options": options,
+                "correct_index": correct_index,
+                "explanation": (
+                    "This statement is taken from the study material or session content "
+                    "provided for this quiz."
+                ),
+            }
+        )
+
+    pool = context_questions + domain_bank + generic_tail
     selected = pool[: max(1, min(num_questions, len(pool)))]
+    difficulty_counts = _difficulty_counts(len(selected))
+    difficulty_sequence = (
+        ["easy"] * difficulty_counts["easy"]
+        + ["medium"] * difficulty_counts["medium"]
+        + ["difficult"] * difficulty_counts["difficult"]
+    )
+    for item, difficulty in zip(selected, difficulty_sequence):
+        item["difficulty"] = difficulty
     return selected, "fallback_question_bank"

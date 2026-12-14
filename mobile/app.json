@@ -28,6 +28,12 @@
       "expo-asset",
       "expo-notifications",
       "expo-font"
-    ]
+    ],
+    "extra": {
+      "eas": {
+        "projectId": "2f76c738-da2c-45f5-a9bb-1fe8e4e0464b"
+      }
+    },
+    "owner": "veda2412"
   }
 }

@@ -1,8 +1,11 @@
+from conftest import register_verified_student
+
+
 def test_separate_registration_login_and_role_isolation(client):
     # Register student
-    s_res = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s_res = register_verified_student(
+        client,
+        {
             "email": "student1@example.com",
             "password": "Password123!",
             "full_name": "Alice Student",
@@ -11,9 +14,8 @@ def test_separate_registration_login_and_role_isolation(client):
             "course": "Science",
         },
     )
-    assert s_res.status_code == 201
-    student_token = s_res.json()["access_token"]
-    student_id = s_res.json()["user"]["id"]
+    student_token = s_res["access_token"]
+    student_id = s_res["user"]["id"]
 
     # Student cannot log in on parent login endpoint
     bad_login = client.post(
@@ -80,14 +82,14 @@ def test_separate_registration_login_and_role_isolation(client):
 
 
 def test_cross_student_data_isolation(client):
-    s1 = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "s1@example.com", "password": "Password123!", "full_name": "Student One"},
-    ).json()["access_token"]
-    s2 = client.post(
-        "/api/v1/auth/student/register",
-        json={"email": "s2@example.com", "password": "Password123!", "full_name": "Student Two"},
-    ).json()["access_token"]
+    s1 = register_verified_student(
+        client,
+        {"email": "s1@example.com", "password": "Password123!", "full_name": "Student One"},
+    )["access_token"]
+    s2 = register_verified_student(
+        client,
+        {"email": "s2@example.com", "password": "Password123!", "full_name": "Student Two"},
+    )["access_token"]
 
     subj = client.post(
         "/api/v1/student/subjects",

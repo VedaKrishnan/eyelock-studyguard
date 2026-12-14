@@ -20,6 +20,9 @@ from app.schemas.auth import (
     UserOut,
 )
 from app.services.email_service import (
+    PARENT_EMAIL_OTP_MAX_ATTEMPTS,
+    PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+    PARENT_EMAIL_OTP_TTL_SECONDS,
     STUDENT_OTP_MAX_ATTEMPTS,
     STUDENT_OTP_MAX_RESENDS,
     STUDENT_OTP_RESEND_COOLDOWN_SECONDS,
@@ -29,6 +32,7 @@ from app.services.email_service import (
     hash_user_security_otp,
     mask_email_address,
     send_password_reset_otp_async,
+    send_parent_account_email_verification_otp_async,
     send_student_registration_otp_async,
 )
 from app.services.fcm_service import create_or_activate_firebase_student
@@ -284,14 +288,147 @@ def link_parent_to_student(
     return link
 
 
-def _remaining_cooldown_seconds(last_sent_at: datetime | None, now: datetime) -> int:
+def _remaining_cooldown_seconds(
+    last_sent_at: datetime | None,
+    now: datetime,
+    cooldown_seconds: int = STUDENT_OTP_RESEND_COOLDOWN_SECONDS,
+) -> int:
     if last_sent_at is None:
         return 0
     sent = last_sent_at if last_sent_at.tzinfo is not None else last_sent_at.replace(tzinfo=timezone.utc)
     elapsed = (now - sent).total_seconds()
-    if elapsed < STUDENT_OTP_RESEND_COOLDOWN_SECONDS:
-        return max(1, int(STUDENT_OTP_RESEND_COOLDOWN_SECONDS - elapsed + 0.999))
+    if elapsed < cooldown_seconds:
+        return max(1, int(cooldown_seconds - elapsed + 0.999))
     return 0
+
+
+async def request_parent_account_email_otp_async(
+    db: Session,
+    *,
+    parent: User,
+) -> StudentOtpPendingResponse:
+    locked_parent = db.scalar(
+        select(User)
+        .where(User.id == parent.id, User.role == UserRole.PARENT)
+        .with_for_update()
+    )
+    if locked_parent is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent account not found.")
+    if locked_parent.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This parent email is already verified.",
+        )
+
+    now = datetime.now(timezone.utc)
+    wait_seconds = _remaining_cooldown_seconds(
+        locked_parent.email_otp_last_sent_at,
+        now,
+        PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+    )
+    if wait_seconds > 0:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail=f"Please wait {wait_seconds} seconds before requesting another verification code.",
+        )
+
+    log = await send_parent_account_email_verification_otp_async(
+        db,
+        parent=locked_parent,
+    )
+    if log.status != EmailDeliveryStatus.SENT:
+        locked_parent.email_otp_hash = None
+        locked_parent.email_otp_expires_at = None
+        locked_parent.email_otp_attempts = 0
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=log.last_error or "Could not send parent verification email right now.",
+        )
+
+    masked = mask_email_address(locked_parent.email) or locked_parent.email
+    return StudentOtpPendingResponse(
+        pending_verification=True,
+        masked_email=masked,
+        expires_in_seconds=PARENT_EMAIL_OTP_TTL_SECONDS,
+        cooldown_seconds=PARENT_EMAIL_OTP_RESEND_COOLDOWN_SECONDS,
+        message=f"A 6-digit verification code was sent to {masked}. It expires in 5 minutes.",
+    )
+
+
+def verify_parent_account_email_otp(
+    db: Session,
+    *,
+    parent: User,
+    code: str,
+) -> User:
+    locked_parent = db.scalar(
+        select(User)
+        .where(User.id == parent.id, User.role == UserRole.PARENT)
+        .with_for_update()
+    )
+    if locked_parent is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Parent account not found.")
+    if locked_parent.email_verified:
+        return locked_parent
+    if locked_parent.email_otp_attempts >= PARENT_EMAIL_OTP_MAX_ATTEMPTS:
+        locked_parent.email_otp_hash = None
+        locked_parent.email_otp_expires_at = None
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Maximum incorrect verification attempts reached. Request a new code.",
+        )
+    if not locked_parent.email_otp_hash or not locked_parent.email_otp_expires_at:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No active verification code found. Request a new code.",
+        )
+
+    now = datetime.now(timezone.utc)
+    expires = locked_parent.email_otp_expires_at
+    if expires.tzinfo is None:
+        expires = expires.replace(tzinfo=timezone.utc)
+    if now >= expires:
+        locked_parent.email_otp_hash = None
+        locked_parent.email_otp_expires_at = None
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Verification code has expired. Request a new code.",
+        )
+
+    expected_hash = hash_user_security_otp(
+        purpose="parent-email-verification",
+        user_id=locked_parent.id,
+        email=locked_parent.email,
+        code=code,
+    )
+    if not hmac.compare_digest(expected_hash, locked_parent.email_otp_hash):
+        locked_parent.email_otp_attempts += 1
+        remaining = PARENT_EMAIL_OTP_MAX_ATTEMPTS - locked_parent.email_otp_attempts
+        if remaining <= 0:
+            locked_parent.email_otp_hash = None
+            locked_parent.email_otp_expires_at = None
+            db.commit()
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Maximum incorrect verification attempts reached. Request a new code.",
+            )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid verification code. {remaining} attempt(s) remaining.",
+        )
+
+    locked_parent.email_verified = True
+    locked_parent.email_otp_hash = None
+    locked_parent.email_otp_expires_at = None
+    locked_parent.email_otp_attempts = 0
+    locked_parent.email_otp_last_sent_at = None
+    db.commit()
+    db.refresh(locked_parent)
+    return locked_parent
 
 
 def _enforce_student_otp_resend_limit(db: Session, user: User, now: datetime) -> None:

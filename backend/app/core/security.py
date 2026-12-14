@@ -96,6 +96,11 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="User account not found or inactive",
         )
+    if user.role == UserRole.STUDENT and not user.email_verified:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Student email verification is required before accessing the portal.",
+        )
     token_tv = payload.get("tv")
     expected_tv = int(getattr(user, "token_version", 1) or 1)
     if token_tv is not None:

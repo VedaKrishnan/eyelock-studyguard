@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock, patch
 
 import cv2
 import numpy as np
+from conftest import register_verified_student
 
 
 def _make_blank_jpeg_b64(brightness: int = 120) -> str:
@@ -15,8 +16,9 @@ def _make_blank_jpeg_b64(brightness: int = 120) -> str:
 
 def test_whitespace_name_validation_rejected(client):
     res = client.post(
-        "/api/v1/auth/student/register",
+        "/api/v1/auth/student/register/firebase",
         json={
+            "id_token": "firebase-id-token-validation-case",
             "email": "ws_user@example.com",
             "password": "Password123!",
             "full_name": "   ",
@@ -30,9 +32,9 @@ def test_whitespace_name_validation_rejected(client):
 
 def test_attention_report_missed_content_recovery_and_rag_chat(client):
     # 1. Register two students to verify data isolation too
-    s1 = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s1 = register_verified_student(
+        client,
+        {
             "email": "rag_student@example.com",
             "password": "Password123!",
             "full_name": "Asha Nair",
@@ -40,12 +42,12 @@ def test_attention_report_missed_content_recovery_and_rag_chat(client):
             "curriculum": "BSc Physics",
             "course": "Electromagnetism",
         },
-    ).json()
+    )
     h1 = {"Authorization": f"Bearer {s1['access_token']}"}
 
-    s2 = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s2 = register_verified_student(
+        client,
+        {
             "email": "other_rag@example.com",
             "password": "Password123!",
             "full_name": "Other Student",
@@ -53,7 +55,7 @@ def test_attention_report_missed_content_recovery_and_rag_chat(client):
             "curriculum": "CBSE",
             "course": "Chemistry",
         },
-    ).json()
+    )
     h2 = {"Authorization": f"Bearer {s2['access_token']}"}
 
     # 2. Subject & Study Session
@@ -181,9 +183,9 @@ def test_attention_report_missed_content_recovery_and_rag_chat(client):
 
 
 def test_parental_controls_and_daily_report_isolation(client):
-    s = client.post(
-        "/api/v1/auth/student/register",
-        json={
+    s = register_verified_student(
+        client,
+        {
             "email": "ctl_student@example.com",
             "password": "Password123!",
             "full_name": "Rohan Kumar",
@@ -191,7 +193,7 @@ def test_parental_controls_and_daily_report_isolation(client):
             "curriculum": "CBSE",
             "course": "Math",
         },
-    ).json()
+    )
     s_headers = {"Authorization": f"Bearer {s['access_token']}"}
     s_id = s["user"]["id"]
     link_code = client.get("/api/v1/student/profile", headers=s_headers).json()["link_code"]
